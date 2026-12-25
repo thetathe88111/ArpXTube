@@ -1112,7 +1112,93 @@ public class MobileBrowseActivity extends MobileActivity
         addYouDivider();
         addYouRow(R.drawable.ic_mobile_settings, getString(R.string.header_settings),
                 this::openSettings);
+        addYouAboutRow();
         addYouSupportRow();
+    }
+
+    private void addYouAboutRow() {
+        addYouRow(android.R.drawable.ic_dialog_info,
+                "About ArpXTube",
+                this::showAboutArpXTubeSheet);
+    }
+
+    private void showAboutArpXTubeSheet() {
+        com.google.android.material.bottomsheet.BottomSheetDialog sheet =
+                new com.google.android.material.bottomsheet.BottomSheetDialog(this);
+        float d = getResources().getDisplayMetrics().density;
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setGravity(android.view.Gravity.CENTER_HORIZONTAL);
+        root.setPadding((int) (22 * d), (int) (18 * d), (int) (22 * d), (int) (26 * d));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(0xFF16161C);
+        bg.setCornerRadii(new float[]{22 * d, 22 * d, 22 * d, 22 * d, 0, 0, 0, 0});
+        root.setBackground(bg);
+
+        TextView title = new TextView(this);
+        title.setText("ArpXTube  v" + BuildConfig.VERSION_NAME);
+        title.setTextColor(android.graphics.Color.WHITE);
+        title.setTextSize(20f);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        root.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("Ad-free YouTube & Shorts • Glass UI\nGitHub: github.com/thetathe88111/ArpXTube");
+        sub.setTextColor(0xBBFFFFFF);
+        sub.setTextSize(13.5f);
+        sub.setGravity(android.view.Gravity.CENTER);
+        sub.setPadding(0, (int) (6 * d), 0, (int) (18 * d));
+        root.addView(sub);
+
+        TextView updateBtn = makeAboutPill("Check for Updates", 0xFFFFFFFF, android.graphics.Color.BLACK, d);
+        updateBtn.setOnClickListener(v -> {
+            sheet.dismiss();
+            MobileUpdateActivity.startCheck(this);
+        });
+        root.addView(updateBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        TextView ghBtn = makeAboutPill("Source Code on GitHub", 0x26FFFFFF, android.graphics.Color.WHITE, d);
+        ghBtn.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        android.net.Uri.parse("https://github.com/thetathe88111/ArpXTube")));
+            } catch (Exception ignored) {}
+        });
+        LinearLayout.LayoutParams ghLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ghLp.topMargin = (int) (10 * d);
+        root.addView(ghBtn, ghLp);
+
+        TextView waBtn = makeAboutPill("Support on WhatsApp (+91 8178565395)", 0xFF25D366, android.graphics.Color.WHITE, d);
+        waBtn.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        android.net.Uri.parse("https://wa.me/918178565395")));
+            } catch (Exception ignored) {}
+        });
+        LinearLayout.LayoutParams waLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        waLp.topMargin = (int) (10 * d);
+        root.addView(waBtn, waLp);
+
+        sheet.setContentView(root);
+        sheet.show();
+    }
+
+    private TextView makeAboutPill(String text, int bgColor, int textColor, float d) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(textColor);
+        tv.setTextSize(14.5f);
+        tv.setTypeface(null, android.graphics.Typeface.BOLD);
+        tv.setGravity(android.view.Gravity.CENTER);
+        tv.setPadding((int) (16 * d), (int) (12 * d), (int) (16 * d), (int) (12 * d));
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(bgColor);
+        bg.setCornerRadius(99 * d);
+        tv.setBackground(bg);
+        return tv;
     }
 
     private void addYouSupportRow() {
