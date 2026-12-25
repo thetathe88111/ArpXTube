@@ -34,6 +34,7 @@ import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
 import androidx.recyclerview.widget.LinearLayoutManager;
@@ -117,10 +118,15 @@ public class ShortsReelActivity extends AppCompatActivity {
         if (titles != null) mTitles.addAll(titles);
         if (channels != null) mChannels.addAll(channels);
 
+        DefaultTrackSelector trackSelector = new DefaultTrackSelector(this);
+        trackSelector.setParameters(trackSelector.buildUponParameters()
+                .setMaxVideoSize(1280, 1280)
+                .setMinVideoSize(480, 480));
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(1500, 10000, 350, 700)
+                .setBufferDurationsMs(1500, 12000, 300, 600)
                 .build();
         mPlayer = new ExoPlayer.Builder(this)
+                .setTrackSelector(trackSelector)
                 .setLoadControl(loadControl)
                 .build();
         mPlayer.setRepeatMode(Player.REPEAT_MODE_ONE);
@@ -141,7 +147,7 @@ public class ShortsReelActivity extends AppCompatActivity {
                     ShortViewHolder svh = (ShortViewHolder) vh;
                     if (playbackState == Player.STATE_READY) {
                         svh.spinner.setVisibility(View.GONE);
-                    } else if (playbackState == Player.STATE_BUFFERING) {
+                    } else if (playbackState == Player.STATE_BUFFERING && svh.thumbIv.getVisibility() != View.VISIBLE) {
                         svh.spinner.setVisibility(View.VISIBLE);
                     }
                 }
@@ -165,7 +171,7 @@ public class ShortsReelActivity extends AppCompatActivity {
         mRecyclerView = new RecyclerView(this);
         mRecyclerView.setBackgroundColor(Color.BLACK);
         mRecyclerView.setHasFixedSize(true);
-        mRecyclerView.setItemViewCacheSize(3);
+        mRecyclerView.setItemViewCacheSize(5);
         mLayoutManager = new LinearLayoutManager(this, RecyclerView.VERTICAL, false);
         mRecyclerView.setLayoutManager(mLayoutManager);
         mSnapHelper = new PagerSnapHelper();
@@ -289,7 +295,7 @@ public class ShortsReelActivity extends AppCompatActivity {
                 ShortViewHolder svh = (ShortViewHolder) vh;
                 if (svh.getBindingAdapterPosition() == position) {
                     svh.playerView.setPlayer(mPlayer);
-                    svh.spinner.setVisibility(View.VISIBLE);
+                    svh.spinner.setVisibility(View.GONE);
                 } else {
                     svh.playerView.setPlayer(null);
                     svh.spinner.setVisibility(View.GONE);
@@ -329,8 +335,10 @@ public class ShortsReelActivity extends AppCompatActivity {
             }).start();
         }
 
-        // Preload next Short URL in background so next swipe starts instantly
+        // Preload next 3 Shorts URLs in background so scrolling is instant & smooth
         preloadUrl(position + 1);
+        preloadUrl(position + 2);
+        preloadUrl(position + 3);
 
         // Load metadata (avatar, subscribe state, like/comment counts)
         Video v = new Video();
@@ -624,51 +632,44 @@ public class ShortsReelActivity extends AppCompatActivity {
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(dp(16), dp(8), dp(16), dp(20));
 
-        int count = Math.min(items.size(), 40);
-        for (int i = 0; i < count; i++) {
-            CommentItem c = items.get(i);
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setPadding(0, dp(10), 0, dp(10));
+        appendCommentsToList(list, items);
 
-            ImageView av = new ImageView(this);
-            av.setBackground(glassCircleBg());
-            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(34), dp(34));
-            avLp.rightMargin = dp(12);
-            row.addView(av, avLp);
-            if (!TextUtils.isEmpty(c.getAuthorPhoto())) {
-                Glide.with(this).load(c.getAuthorPhoto()).circleCrop().into(av);
-            }
-
-            LinearLayout col = new LinearLayout(this);
-            col.setOrientation(LinearLayout.VERTICAL);
-            String author = !TextUtils.isEmpty(c.getAuthorName()) ? c.getAuthorName() : "User";
-            String date = !TextUtils.isEmpty(c.getPublishedDate()) ? " • " + c.getPublishedDate() : "";
-            TextView metaTv = new TextView(this);
-            metaTv.setText(author + date);
-            metaTv.setTextColor(0x99FFFFFF);
-            metaTv.setTextSize(12f);
-            col.addView(metaTv);
-
-            TextView msgTv = new TextView(this);
-            msgTv.setText(!TextUtils.isEmpty(c.getMessage()) ? c.getMessage() : "");
-            msgTv.setTextColor(Color.WHITE);
-            msgTv.setTextSize(14f);
-            msgTv.setPadding(0, dp(3), 0, dp(4));
-            col.addView(msgTv);
-
-            String likes = !TextUtils.isEmpty(c.getLikeCount()) ? "👍 " + c.getLikeCount() : "";
-            String replies = !TextUtils.isEmpty(c.getReplyCount()) ? "   💬 " + c.getReplyCount() : "";
-            if (!likes.isEmpty() || !replies.isEmpty()) {
-                TextView statsTv = new TextView(this);
-                statsTv.setText((likes + replies).trim());
-                statsTv.setTextColor(0xAAFFFFFF);
-                statsTv.setTextSize(12f);
-                col.addView(statsTv);
-            }
-
-            row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            list.addView(row);
+        if (!TextUtils.isEmpty(group.getNextCommentsKey())) {
+            final String[] nextKeyHolder = new String[]{group.getNextCommentsKey()};
+            TextView loadMoreBtn = new TextView(this);
+            loadMoreBtn.setText("Load more comments");
+            loadMoreBtn.setTextColor(0xFF3EA6FF);
+            loadMoreBtn.setTextSize(14f);
+            loadMoreBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+            loadMoreBtn.setGravity(Gravity.CENTER);
+            loadMoreBtn.setPadding(0, dp(12), 0, dp(12));
+            loadMoreBtn.setOnClickListener(v -> {
+                String k = nextKeyHolder[0];
+                if (TextUtils.isEmpty(k)) return;
+                loadMoreBtn.setText("Loading...");
+                new Thread(() -> {
+                    try {
+                        CommentGroup more = YouTubeServiceManager.instance().getCommentsService()
+                                .getCommentsObserve(k)
+                                .blockingFirst();
+                        runOnUiThread(() -> {
+                            list.removeView(loadMoreBtn);
+                            if (more != null && more.getComments() != null) {
+                                appendCommentsToList(list, more.getComments());
+                            }
+                            String nk = more != null ? more.getNextCommentsKey() : null;
+                            nextKeyHolder[0] = nk;
+                            if (!TextUtils.isEmpty(nk)) {
+                                loadMoreBtn.setText("Load more comments");
+                                list.addView(loadMoreBtn);
+                            }
+                        });
+                    } catch (Throwable ignored) {
+                        runOnUiThread(() -> loadMoreBtn.setText("Load more comments"));
+                    }
+                }).start();
+            });
+            list.addView(loadMoreBtn);
         }
         scroll.addView(list);
         root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxH));
@@ -749,6 +750,55 @@ public class ShortsReelActivity extends AppCompatActivity {
         sheet.show();
     }
 
+    private void appendCommentsToList(LinearLayout list, List<CommentItem> items) {
+        if (items == null) return;
+        for (CommentItem c : items) {
+            if (c == null) continue;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding(0, dp(10), 0, dp(10));
+
+            ImageView av = new ImageView(this);
+            av.setBackground(glassCircleBg());
+            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+            avLp.rightMargin = dp(12);
+            row.addView(av, avLp);
+            if (!TextUtils.isEmpty(c.getAuthorPhoto())) {
+                Glide.with(this).load(c.getAuthorPhoto()).circleCrop().into(av);
+            }
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            String author = !TextUtils.isEmpty(c.getAuthorName()) ? c.getAuthorName() : "User";
+            String date = !TextUtils.isEmpty(c.getPublishedDate()) ? " • " + c.getPublishedDate() : "";
+            TextView metaTv = new TextView(this);
+            metaTv.setText(author + date);
+            metaTv.setTextColor(0x99FFFFFF);
+            metaTv.setTextSize(12f);
+            col.addView(metaTv);
+
+            TextView msgTv = new TextView(this);
+            msgTv.setText(!TextUtils.isEmpty(c.getMessage()) ? c.getMessage() : "");
+            msgTv.setTextColor(Color.WHITE);
+            msgTv.setTextSize(14f);
+            msgTv.setPadding(0, dp(3), 0, dp(4));
+            col.addView(msgTv);
+
+            String likes = !TextUtils.isEmpty(c.getLikeCount()) ? "👍 " + c.getLikeCount() : "";
+            String replies = !TextUtils.isEmpty(c.getReplyCount()) ? "   💬 " + c.getReplyCount() : "";
+            if (!likes.isEmpty() || !replies.isEmpty()) {
+                TextView statsTv = new TextView(this);
+                statsTv.setText((likes + replies).trim());
+                statsTv.setTextColor(0xAAFFFFFF);
+                statsTv.setTextSize(12f);
+                col.addView(statsTv);
+            }
+
+            row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            list.addView(row);
+        }
+    }
+
     private void shareShort(int position) {
         if (position < 0 || position >= mVideoIds.size()) return;
         String url = "https://youtube.com/shorts/" + mVideoIds.get(position);
@@ -760,21 +810,29 @@ public class ShortsReelActivity extends AppCompatActivity {
 
     private String pickStreamUrl(MediaItemFormatInfo info) {
         if (info == null) return null;
-        List<MediaFormat> urls = info.getUrlFormats();
-        if (urls != null && !urls.isEmpty()) {
-            // Prefer muxed MP4 stream for fastest, most reliable mobile Shorts playback
-            for (MediaFormat f : urls) {
-                if (f != null && !TextUtils.isEmpty(f.getUrl())
-                        && f.getMimeType() != null && f.getMimeType().contains("mp4")) {
-                    return f.getUrl();
-                }
-            }
-            if (!TextUtils.isEmpty(urls.get(0).getUrl())) {
-                return urls.get(0).getUrl();
-            }
-        }
+        // Prefer HLS manifest first because YouTube HLS provides crisp 720p/1080p adaptive streams
         if (info.containsHlsUrl() && !TextUtils.isEmpty(info.getHlsManifestUrl())) {
             return info.getHlsManifestUrl();
+        }
+        List<MediaFormat> urls = info.getUrlFormats();
+        if (urls != null && !urls.isEmpty()) {
+            MediaFormat best = null;
+            int bestH = -1;
+            for (MediaFormat f : urls) {
+                if (f != null && !TextUtils.isEmpty(f.getUrl())) {
+                    int h = f.getHeight();
+                    if (h >= 720 && h <= 1080) {
+                        return f.getUrl();
+                    }
+                    if (h > bestH) {
+                        bestH = h;
+                        best = f;
+                    }
+                }
+            }
+            if (best != null) {
+                return best.getUrl();
+            }
         }
         return null;
     }
@@ -998,7 +1056,7 @@ public class ShortsReelActivity extends AppCompatActivity {
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     Gravity.BOTTOM | Gravity.END);
-            actLp.rightMargin = dp(10);
+            actLp.rightMargin = dp(18);
             actLp.bottomMargin = dp(155);
             container.addView(actionsCol, actLp);
 
