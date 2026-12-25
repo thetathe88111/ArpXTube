@@ -32,8 +32,14 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.database.StandaloneDatabaseProvider;
+import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.cache.CacheDataSource;
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
+import androidx.media3.datasource.cache.SimpleCache;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
@@ -80,6 +86,9 @@ public class ShortsReelActivity extends AppCompatActivity {
     private LinearLayoutManager mLayoutManager;
     private PagerSnapHelper mSnapHelper;
     private ExoPlayer mPlayer;
+    private ExoPlayer mNextPlayer;
+    private int mNextPreparedPos = -1;
+    private static SimpleCache sShortsCache;
     private ProgressBar mBottomProgress;
     private int mCurrentPos = -1;
 
@@ -118,52 +127,9 @@ public class ShortsReelActivity extends AppCompatActivity {
         if (titles != null) mTitles.addAll(titles);
         if (channels != null) mChannels.addAll(channels);
 
-        DefaultTrackSelector trackSelector = new DefaultTrackSelector(this);
-        trackSelector.setParameters(trackSelector.buildUponParameters()
-                .setMaxVideoSize(1280, 1280)
-                .setMinVideoSize(480, 480));
-        DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(1500, 12000, 300, 600)
-                .build();
-        mPlayer = new ExoPlayer.Builder(this)
-                .setTrackSelector(trackSelector)
-                .setLoadControl(loadControl)
-                .build();
-        mPlayer.setRepeatMode(Player.REPEAT_MODE_ONE);
-        mPlayer.addListener(new Player.Listener() {
-            @Override
-            public void onRenderedFirstFrame() {
-                RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(mCurrentPos);
-                if (vh instanceof ShortViewHolder) {
-                    ((ShortViewHolder) vh).thumbIv.setVisibility(View.GONE);
-                    ((ShortViewHolder) vh).spinner.setVisibility(View.GONE);
-                }
-            }
-
-            @Override
-            public void onPlaybackStateChanged(int playbackState) {
-                RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(mCurrentPos);
-                if (vh instanceof ShortViewHolder) {
-                    ShortViewHolder svh = (ShortViewHolder) vh;
-                    if (playbackState == Player.STATE_READY) {
-                        svh.spinner.setVisibility(View.GONE);
-                    } else if (playbackState == Player.STATE_BUFFERING && svh.thumbIv.getVisibility() != View.VISIBLE) {
-                        svh.spinner.setVisibility(View.VISIBLE);
-                    }
-                }
-            }
-
-            @Override
-            public void onPlayerError(@NonNull PlaybackException error) {
-                RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(mCurrentPos);
-                if (vh instanceof ShortViewHolder) {
-                    ((ShortViewHolder) vh).spinner.setVisibility(View.GONE);
-                }
-                if (mCurrentPos >= 0 && mCurrentPos < mVideoIds.size()) {
-                    mUrlCache.remove(mVideoIds.get(mCurrentPos));
-                }
-            }
-        });
+        mPlayer = buildPlayer();
+        mNextPlayer = buildPlayer();
+        attachActiveListener();
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -285,9 +251,100 @@ public class ShortsReelActivity extends AppCompatActivity {
         return d;
     }
 
+    private final Player.Listener mActiveListener = new Player.Listener() {
+        @Override
+        public void onRenderedFirstFrame() {
+            RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(mCurrentPos);
+            if (vh instanceof ShortViewHolder) {
+                ((ShortViewHolder) vh).thumbIv.setVisibility(View.GONE);
+                ((ShortViewHolder) vh).spinner.setVisibility(View.GONE);
+            }
+        }
+
+        @Override
+        public void onPlaybackStateChanged(int playbackState) {
+            RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(mCurrentPos);
+            if (vh instanceof ShortViewHolder) {
+                ShortViewHolder svh = (ShortViewHolder) vh;
+                if (playbackState == Player.STATE_READY) {
+                    svh.thumbIv.setVisibility(View.GONE);
+                    svh.spinner.setVisibility(View.GONE);
+                }
+            }
+        }
+
+        @Override
+        public void onPlayerError(@NonNull PlaybackException error) {
+            if (mCurrentPos >= 0 && mCurrentPos < mVideoIds.size()) {
+                mUrlCache.remove(mVideoIds.get(mCurrentPos));
+            }
+        }
+    };
+
+    private synchronized SimpleCache getShortsCache() {
+        if (sShortsCache == null) {
+            java.io.File dir = new java.io.File(getCacheDir(), "shorts_cache");
+            sShortsCache = new SimpleCache(
+                    dir,
+                    new LeastRecentlyUsedCacheEvictor(64L * 1024 * 1024),
+                    new StandaloneDatabaseProvider(getApplicationContext()));
+        }
+        return sShortsCache;
+    }
+
+    private ExoPlayer buildPlayer() {
+        DefaultTrackSelector trackSelector = new DefaultTrackSelector(this);
+        trackSelector.setParameters(trackSelector.buildUponParameters()
+                .setMaxVideoSize(1280, 1280)
+                .setMinVideoSize(480, 480));
+        DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
+                .setBufferDurationsMs(1500, 12000, 250, 500)
+                .build();
+        DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
+                .setAllowCrossProtocolRedirects(true);
+        CacheDataSource.Factory cacheFactory = new CacheDataSource.Factory()
+                .setCache(getShortsCache())
+                .setUpstreamDataSourceFactory(httpFactory)
+                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
+        ExoPlayer p = new ExoPlayer.Builder(this)
+                .setMediaSourceFactory(new DefaultMediaSourceFactory(cacheFactory))
+                .setTrackSelector(trackSelector)
+                .setLoadControl(loadControl)
+                .build();
+        p.setRepeatMode(Player.REPEAT_MODE_ONE);
+        return p;
+    }
+
+    private void attachActiveListener() {
+        if (mNextPlayer != null) mNextPlayer.removeListener(mActiveListener);
+        if (mPlayer != null) {
+            mPlayer.removeListener(mActiveListener);
+            mPlayer.addListener(mActiveListener);
+        }
+    }
+
     private void playAt(int position) {
         if (position < 0 || position >= mVideoIds.size()) return;
         mCurrentPos = position;
+
+        boolean usedPrewarmed = (position == mNextPreparedPos && mNextPlayer != null);
+        if (usedPrewarmed) {
+            if (mPlayer != null) {
+                mPlayer.pause();
+                mPlayer.stop();
+                mPlayer.clearMediaItems();
+            }
+            ExoPlayer tmp = mPlayer;
+            mPlayer = mNextPlayer;
+            mNextPlayer = tmp;
+            mNextPreparedPos = -1;
+            attachActiveListener();
+        } else {
+            if (mPlayer != null) {
+                mPlayer.stop();
+                mPlayer.clearMediaItems();
+            }
+        }
 
         for (int i = 0; i < mRecyclerView.getChildCount(); i++) {
             RecyclerView.ViewHolder vh = mRecyclerView.getChildViewHolder(mRecyclerView.getChildAt(i));
@@ -296,6 +353,9 @@ public class ShortsReelActivity extends AppCompatActivity {
                 if (svh.getBindingAdapterPosition() == position) {
                     svh.playerView.setPlayer(mPlayer);
                     svh.spinner.setVisibility(View.GONE);
+                    if (usedPrewarmed && mPlayer != null && mPlayer.getPlaybackState() == Player.STATE_READY) {
+                        svh.thumbIv.setVisibility(View.GONE);
+                    }
                 } else {
                     svh.playerView.setPlayer(null);
                     svh.spinner.setVisibility(View.GONE);
@@ -303,40 +363,37 @@ public class ShortsReelActivity extends AppCompatActivity {
             }
         }
 
-        mPlayer.stop();
-        mPlayer.clearMediaItems();
-
         String vid = mVideoIds.get(position);
-        String cachedUrl = mUrlCache.get(vid);
-        if (!TextUtils.isEmpty(cachedUrl)) {
-            startStream(position, cachedUrl);
+        if (usedPrewarmed) {
+            if (mPlayer != null) {
+                mPlayer.setPlayWhenReady(true);
+                mPlayer.play();
+            }
         } else {
-            new Thread(() -> {
-                try {
-                    MediaItemFormatInfo formatInfo = YouTubeServiceManager.instance()
-                            .getMediaItemService().getFormatInfo(vid);
-                    String streamUrl = pickStreamUrl(formatInfo);
-                    if (!TextUtils.isEmpty(streamUrl)) {
-                        mUrlCache.put(vid, streamUrl);
-                        runOnUiThread(() -> {
-                            if (!isFinishing() && !isDestroyed() && mCurrentPos == position) {
-                                startStream(position, streamUrl);
-                            }
-                        });
-                    } else {
-                        runOnUiThread(() -> {
-                            RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(position);
-                            if (vh instanceof ShortViewHolder) {
-                                ((ShortViewHolder) vh).spinner.setVisibility(View.GONE);
-                            }
-                        });
-                    }
-                } catch (Throwable ignored) {}
-            }).start();
+            String cachedUrl = mUrlCache.get(vid);
+            if (!TextUtils.isEmpty(cachedUrl)) {
+                startStream(position, cachedUrl);
+            } else {
+                new Thread(() -> {
+                    try {
+                        MediaItemFormatInfo formatInfo = YouTubeServiceManager.instance()
+                                .getMediaItemService().getFormatInfo(vid);
+                        String streamUrl = pickStreamUrl(formatInfo);
+                        if (!TextUtils.isEmpty(streamUrl)) {
+                            mUrlCache.put(vid, streamUrl);
+                            runOnUiThread(() -> {
+                                if (!isFinishing() && !isDestroyed() && mCurrentPos == position) {
+                                    startStream(position, streamUrl);
+                                }
+                            });
+                        }
+                    } catch (Throwable ignored) {}
+                }).start();
+            }
         }
 
-        // Preload next 3 Shorts URLs in background so scrolling is instant & smooth
-        preloadUrl(position + 1);
+        // Pre-warm next ExoPlayer + preload next 3 URLs so next swipe starts in 0ms
+        prewarmNextPlayer(position + 1);
         preloadUrl(position + 2);
         preloadUrl(position + 3);
 
@@ -357,6 +414,41 @@ public class ShortsReelActivity extends AppCompatActivity {
                     }
                 });
             });
+        }
+    }
+
+    private void prewarmNextPlayer(int position) {
+        if (position < 0 || position >= mVideoIds.size() || mNextPlayer == null) return;
+        String vid = mVideoIds.get(position);
+        String cachedUrl = mUrlCache.get(vid);
+        if (!TextUtils.isEmpty(cachedUrl)) {
+            mNextPreparedPos = position;
+            mNextPlayer.stop();
+            mNextPlayer.clearMediaItems();
+            mNextPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(cachedUrl)));
+            mNextPlayer.setPlayWhenReady(false);
+            mNextPlayer.prepare();
+        } else {
+            new Thread(() -> {
+                try {
+                    MediaItemFormatInfo info = YouTubeServiceManager.instance()
+                            .getMediaItemService().getFormatInfo(vid);
+                    String url = pickStreamUrl(info);
+                    if (!TextUtils.isEmpty(url)) {
+                        mUrlCache.put(vid, url);
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !isDestroyed() && mNextPlayer != null && mCurrentPos + 1 == position) {
+                                mNextPreparedPos = position;
+                                mNextPlayer.stop();
+                                mNextPlayer.clearMediaItems();
+                                mNextPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(url)));
+                                mNextPlayer.setPlayWhenReady(false);
+                                mNextPlayer.prepare();
+                            }
+                        });
+                    }
+                } catch (Throwable ignored) {}
+            }).start();
         }
     }
 
@@ -853,6 +945,10 @@ public class ShortsReelActivity extends AppCompatActivity {
         if (mPlayer != null) {
             mPlayer.release();
             mPlayer = null;
+        }
+        if (mNextPlayer != null) {
+            mNextPlayer.release();
+            mNextPlayer = null;
         }
         super.onDestroy();
     }
