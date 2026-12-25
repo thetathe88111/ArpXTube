@@ -1,0 +1,1026 @@
+package com.newtube.mobile.ui.shorts;
+
+import android.app.DownloadManager;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.drawable.ClipDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.TextUtils;
+import android.view.GestureDetector;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.annotation.NonNull;
+import androidx.appcompat.app.AlertDialog;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.Player;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.ui.AspectRatioFrameLayout;
+import androidx.media3.ui.PlayerView;
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.PagerSnapHelper;
+import androidx.recyclerview.widget.RecyclerView;
+
+import com.bumptech.glide.Glide;
+import com.google.android.material.bottomsheet.BottomSheetDialog;
+import com.liskovsoft.mediaserviceinterfaces.MediaItemService;
+import com.liskovsoft.mediaserviceinterfaces.data.CommentGroup;
+import com.liskovsoft.mediaserviceinterfaces.data.CommentItem;
+import com.liskovsoft.mediaserviceinterfaces.data.MediaFormat;
+import com.liskovsoft.mediaserviceinterfaces.data.MediaItemFormatInfo;
+import com.liskovsoft.mediaserviceinterfaces.data.MediaItemMetadata;
+import com.liskovsoft.smartyoutubetv2.common.app.models.data.Video;
+import com.liskovsoft.smartyoutubetv2.common.app.presenters.ChannelPresenter;
+import com.liskovsoft.smartyoutubetv2.common.misc.MediaServiceManager;
+import com.liskovsoft.youtubeapi.service.YouTubeServiceManager;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+public class ShortsReelActivity extends AppCompatActivity {
+
+    public static final String EXTRA_VIDEO_IDS = "extra_video_ids";
+    public static final String EXTRA_TITLES = "extra_titles";
+    public static final String EXTRA_CHANNELS = "extra_channels";
+    public static final String EXTRA_START_INDEX = "extra_start_index";
+
+    private final List<String> mVideoIds = new ArrayList<>();
+    private final List<String> mTitles = new ArrayList<>();
+    private final List<String> mChannels = new ArrayList<>();
+    private final Set<String> mLikedIds = new HashSet<>();
+    private final Map<String, MediaItemMetadata> mMetaCache = new HashMap<>();
+    private final Set<String> mSubscribedChannels = new HashSet<>();
+
+    private RecyclerView mRecyclerView;
+    private LinearLayoutManager mLayoutManager;
+    private PagerSnapHelper mSnapHelper;
+    private ExoPlayer mPlayer;
+    private ProgressBar mBottomProgress;
+    private int mCurrentPos = -1;
+
+    private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mProgressTick = new Runnable() {
+        @Override
+        public void run() {
+            if (mPlayer != null && mBottomProgress != null) {
+                long dur = mPlayer.getDuration();
+                long pos = mPlayer.getCurrentPosition();
+                if (dur > 0) {
+                    int permille = (int) Math.min(1000, Math.max(0, (pos * 1000L) / dur));
+                    mBottomProgress.setProgress(permille);
+                } else {
+                    mBottomProgress.setProgress(0);
+                }
+            }
+            mHandler.postDelayed(this, 200);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        ArrayList<String> ids = getIntent().getStringArrayListExtra(EXTRA_VIDEO_IDS);
+        ArrayList<String> titles = getIntent().getStringArrayListExtra(EXTRA_TITLES);
+        ArrayList<String> channels = getIntent().getStringArrayListExtra(EXTRA_CHANNELS);
+        int startIndex = getIntent().getIntExtra(EXTRA_START_INDEX, 0);
+
+        if (ids == null || ids.isEmpty()) {
+            finish();
+            return;
+        }
+        mVideoIds.addAll(ids);
+        if (titles != null) mTitles.addAll(titles);
+        if (channels != null) mChannels.addAll(channels);
+
+        mPlayer = new ExoPlayer.Builder(this).build();
+        mPlayer.setRepeatMode(Player.REPEAT_MODE_ONE);
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+
+        mRecyclerView = new RecyclerView(this);
+        mRecyclerView.setBackgroundColor(Color.BLACK);
+        mLayoutManager = new LinearLayoutManager(this, RecyclerView.VERTICAL, false);
+        mRecyclerView.setLayoutManager(mLayoutManager);
+        mSnapHelper = new PagerSnapHelper();
+        mSnapHelper.attachToRecyclerView(mRecyclerView);
+        mRecyclerView.setAdapter(new ShortsAdapter());
+
+        mRecyclerView.addOnScrollListener(new RecyclerView.OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(@NonNull RecyclerView rv, int newState) {
+                if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                    View snapView = mSnapHelper.findSnapView(mLayoutManager);
+                    if (snapView != null) {
+                        int pos = mLayoutManager.getPosition(snapView);
+                        if (pos != RecyclerView.NO_POSITION && pos != mCurrentPos) {
+                            playAt(pos);
+                        }
+                    }
+                }
+            }
+        });
+
+        root.addView(mRecyclerView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Top bar: Back arrow + "Shorts"
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(14), dp(38), dp(14), dp(12));
+        GradientDrawable topGrad = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xBB000000, 0x00000000});
+        topBar.setBackground(topGrad);
+
+        TextView backBtn = new TextView(this);
+        backBtn.setText("←");
+        backBtn.setTextColor(Color.WHITE);
+        backBtn.setTextSize(22f);
+        backBtn.setPadding(dp(6), dp(4), dp(14), dp(4));
+        backBtn.setOnClickListener(v -> finish());
+
+        TextView headerTitle = new TextView(this);
+        headerTitle.setText("Shorts");
+        headerTitle.setTextColor(Color.WHITE);
+        headerTitle.setTextSize(19f);
+        headerTitle.setTypeface(null, android.graphics.Typeface.BOLD);
+        LinearLayout.LayoutParams htLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        topBar.addView(backBtn);
+        topBar.addView(headerTitle, htLp);
+
+        TextView moreBtn = new TextView(this);
+        moreBtn.setText("⋮");
+        moreBtn.setTextColor(Color.WHITE);
+        moreBtn.setTextSize(22f);
+        moreBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        moreBtn.setPadding(dp(12), dp(4), dp(8), dp(4));
+        moreBtn.setOnClickListener(v -> showMoreOptions(mCurrentPos));
+        topBar.addView(moreBtn);
+
+        root.addView(topBar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP));
+
+        // Bottom thin red progress bar
+        mBottomProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        mBottomProgress.setMax(1000);
+        mBottomProgress.setProgress(0);
+        GradientDrawable track = new GradientDrawable();
+        track.setColor(0x33FFFFFF);
+        GradientDrawable fill = new GradientDrawable();
+        fill.setColor(0xFFFF0033);
+        ClipDrawable clip = new ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL);
+        LayerDrawable layers = new LayerDrawable(new android.graphics.drawable.Drawable[]{track, clip});
+        layers.setId(0, android.R.id.background);
+        layers.setId(1, android.R.id.progress);
+        mBottomProgress.setProgressDrawable(layers);
+
+        FrameLayout.LayoutParams progLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(3),
+                Gravity.BOTTOM);
+        progLp.bottomMargin = dp(8);
+        root.addView(mBottomProgress, progLp);
+
+        setContentView(root);
+
+        int safeStart = Math.max(0, Math.min(startIndex, mVideoIds.size() - 1));
+        mRecyclerView.scrollToPosition(safeStart);
+        mRecyclerView.post(() -> playAt(safeStart));
+        mHandler.post(mProgressTick);
+    }
+
+    private GradientDrawable glassCircleBg() {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(0x6616161C);
+        d.setStroke(dp(1), 0x26FFFFFF);
+        d.setShape(GradientDrawable.OVAL);
+        return d;
+    }
+
+    private GradientDrawable subscribePillBg(boolean subscribed) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(subscribed ? 0x9926262E : Color.WHITE);
+        if (subscribed) {
+            d.setStroke(dp(1), 0x33FFFFFF);
+        }
+        d.setCornerRadius(dp(99));
+        return d;
+    }
+
+    private void playAt(int position) {
+        if (position < 0 || position >= mVideoIds.size()) return;
+        mCurrentPos = position;
+
+        for (int i = 0; i < mRecyclerView.getChildCount(); i++) {
+            RecyclerView.ViewHolder vh = mRecyclerView.getChildViewHolder(mRecyclerView.getChildAt(i));
+            if (vh instanceof ShortViewHolder) {
+                ShortViewHolder svh = (ShortViewHolder) vh;
+                if (svh.getBindingAdapterPosition() == position) {
+                    svh.playerView.setPlayer(mPlayer);
+                    svh.spinner.setVisibility(View.VISIBLE);
+                } else {
+                    svh.playerView.setPlayer(null);
+                    svh.spinner.setVisibility(View.GONE);
+                }
+            }
+        }
+
+        mPlayer.stop();
+        mPlayer.clearMediaItems();
+
+        String vid = mVideoIds.get(position);
+        Video v = new Video();
+        v.videoId = vid;
+
+        MediaServiceManager.instance().loadFormatInfo(v, formatInfo -> {
+            if (isFinishing() || isDestroyed() || mCurrentPos != position) return;
+            String streamUrl = pickStreamUrl(formatInfo);
+            if (streamUrl != null) {
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed() || mCurrentPos != position) return;
+                    mPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)));
+                    mPlayer.prepare();
+                    mPlayer.setPlayWhenReady(true);
+                    RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(position);
+                    if (vh instanceof ShortViewHolder) {
+                        ((ShortViewHolder) vh).spinner.setVisibility(View.GONE);
+                    }
+                });
+            }
+        });
+
+        // Load metadata (avatar, subscribe state, like/comment counts)
+        if (!mMetaCache.containsKey(vid)) {
+            MediaServiceManager.instance().loadMetadata(v, metadata -> {
+                if (metadata == null || isFinishing() || isDestroyed()) return;
+                mMetaCache.put(vid, metadata);
+                if (metadata.isSubscribed() && !TextUtils.isEmpty(metadata.getChannelId())) {
+                    mSubscribedChannels.add(metadata.getChannelId());
+                }
+                runOnUiThread(() -> {
+                    RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(position);
+                    if (vh instanceof ShortViewHolder) {
+                        bindMetadata((ShortViewHolder) vh, position, metadata);
+                    }
+                });
+            });
+        }
+    }
+
+    private void bindMetadata(ShortViewHolder holder, int position, MediaItemMetadata meta) {
+        if (meta == null) return;
+        if (!TextUtils.isEmpty(meta.getAuthor())) {
+            String author = meta.getAuthor().trim();
+            holder.chanTv.setText(author.startsWith("@") ? author : "@" + author);
+        }
+        if (!TextUtils.isEmpty(meta.getAuthorImageUrl())) {
+            Glide.with(this)
+                    .load(meta.getAuthorImageUrl())
+                    .circleCrop()
+                    .into(holder.avatarIv);
+        }
+        String chId = meta.getChannelId();
+        boolean subbed = !TextUtils.isEmpty(chId) && mSubscribedChannels.contains(chId);
+        holder.subBtn.setText(subbed ? "Subscribed" : "Subscribe");
+        holder.subBtn.setTextColor(subbed ? Color.WHITE : Color.BLACK);
+        holder.subBtn.setBackground(subscribePillBg(subbed));
+        holder.subBtn.setVisibility(TextUtils.isEmpty(chId) ? View.GONE : View.VISIBLE);
+
+        String likeCount = !TextUtils.isEmpty(meta.getLikeCount()) ? meta.getLikeCount() : "Like";
+        boolean liked = mLikedIds.contains(mVideoIds.get(position));
+        holder.likeLabel.setText(liked ? "Liked" : likeCount);
+
+        String commentCount = !TextUtils.isEmpty(meta.getCommentsCount()) ? meta.getCommentsCount() : "0";
+        holder.commentLabel.setText(commentCount);
+    }
+
+    private void toggleLike(int position, TextView likeIcon, TextView likeLabel) {
+        if (position < 0 || position >= mVideoIds.size()) return;
+        String videoId = mVideoIds.get(position);
+        boolean nowLiked = !mLikedIds.contains(videoId);
+        if (nowLiked) {
+            mLikedIds.add(videoId);
+            likeIcon.setText("♥");
+            likeIcon.setTextColor(0xFFFF4757);
+            likeLabel.setText("Liked");
+        } else {
+            mLikedIds.remove(videoId);
+            likeIcon.setText("♡");
+            likeIcon.setTextColor(Color.WHITE);
+            MediaItemMetadata meta = mMetaCache.get(videoId);
+            likeLabel.setText(meta != null && !TextUtils.isEmpty(meta.getLikeCount()) ? meta.getLikeCount() : "Like");
+        }
+
+        likeIcon.animate().scaleX(1.3f).scaleY(1.3f).setDuration(120)
+                .withEndAction(() -> likeIcon.animate().scaleX(1f).scaleY(1f).setDuration(120).start())
+                .start();
+
+        new Thread(() -> {
+            try {
+                com.liskovsoft.youtubeapi.service.data.YouTubeMediaItem item =
+                        new com.liskovsoft.youtubeapi.service.data.YouTubeMediaItem();
+                item.setVideoId(videoId);
+                MediaItemService svc = YouTubeServiceManager.instance().getMediaItemService();
+                if (nowLiked) svc.setLike(item);
+                else svc.removeLike(item);
+            } catch (Throwable ignored) {}
+        }).start();
+    }
+
+    private void toggleSubscribe(int position, TextView subBtn) {
+        if (position < 0 || position >= mVideoIds.size()) return;
+        MediaItemMetadata meta = mMetaCache.get(mVideoIds.get(position));
+        if (meta == null || TextUtils.isEmpty(meta.getChannelId())) return;
+        String chId = meta.getChannelId();
+        boolean nowSub = !mSubscribedChannels.contains(chId);
+        if (nowSub) mSubscribedChannels.add(chId);
+        else mSubscribedChannels.remove(chId);
+
+        subBtn.setText(nowSub ? "Subscribed" : "Subscribe");
+        subBtn.setTextColor(nowSub ? Color.WHITE : Color.BLACK);
+        subBtn.setBackground(subscribePillBg(nowSub));
+
+        new Thread(() -> {
+            try {
+                MediaItemService svc = YouTubeServiceManager.instance().getMediaItemService();
+                if (nowSub) svc.subscribe(chId);
+                else svc.unsubscribe(chId);
+            } catch (Throwable ignored) {}
+        }).start();
+    }
+
+    private void openChannel(int position) {
+        if (position < 0 || position >= mVideoIds.size()) return;
+        MediaItemMetadata meta = mMetaCache.get(mVideoIds.get(position));
+        if (meta == null || TextUtils.isEmpty(meta.getChannelId())) return;
+        Video v = new Video();
+        v.channelId = meta.getChannelId();
+        v.author = meta.getAuthor();
+        v.title = meta.getAuthor();
+        ChannelPresenter.instance(this).openChannel(v);
+    }
+
+    private void openComments(int position) {
+        if (position < 0 || position >= mVideoIds.size()) return;
+        MediaItemMetadata meta = mMetaCache.get(mVideoIds.get(position));
+        String key = meta != null ? meta.getCommentsKey() : null;
+        if (TextUtils.isEmpty(key)) {
+            Toast.makeText(this, "Comments unavailable for this Short", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new Thread(() -> {
+            try {
+                CommentGroup group = YouTubeServiceManager.instance().getCommentsService()
+                        .getCommentsObserve(key)
+                        .blockingFirst();
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        showCommentsDialog(group);
+                    }
+                });
+            } catch (Throwable t) {
+                runOnUiThread(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(this, "Could not load comments", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void showMoreOptions(int position) {
+        if (position < 0 || position >= mVideoIds.size()) return;
+        String[] opts = new String[]{"Download Short", "Open Channel", "Share Short", "Copy Link"};
+        new AlertDialog.Builder(this)
+                .setTitle("Options")
+                .setItems(opts, (d, which) -> {
+                    if (which == 0) {
+                        downloadShort(position);
+                    } else if (which == 1) {
+                        openChannel(position);
+                    } else if (which == 2) {
+                        shareShort(position);
+                    } else if (which == 3) {
+                        String url = "https://youtube.com/shorts/" + mVideoIds.get(position);
+                        android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                                getSystemService(CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("Short URL", url));
+                            Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                })
+                .show();
+    }
+
+    private void downloadShort(int position) {
+        if (position < 0 || position >= mVideoIds.size()) return;
+        String vid = mVideoIds.get(position);
+        Toast.makeText(this, "Starting download...", Toast.LENGTH_SHORT).show();
+        Video v = new Video();
+        v.videoId = vid;
+        MediaServiceManager.instance().loadFormatInfo(v, info -> {
+            String url = null;
+            if (info != null && info.getUrlFormats() != null && !info.getUrlFormats().isEmpty()) {
+                url = info.getUrlFormats().get(0).getUrl();
+            }
+            final String dlUrl = url;
+            runOnUiThread(() -> {
+                if (TextUtils.isEmpty(dlUrl)) {
+                    Toast.makeText(this, "No downloadable MP4 stream found", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                try {
+                    DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                    DownloadManager.Request req = new DownloadManager.Request(Uri.parse(dlUrl));
+                    String rawTitle = position < mTitles.size() ? mTitles.get(position) : "short";
+                    String safeTitle = rawTitle.replaceAll("[^a-zA-Z0-9._-]", "_");
+                    if (safeTitle.length() > 40) safeTitle = safeTitle.substring(0, 40);
+                    req.setTitle("ArpXTube - " + rawTitle);
+                    req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS,
+                            "ArpXTube_" + safeTitle + "_" + vid + ".mp4");
+                    if (dm != null) {
+                        dm.enqueue(req);
+                        Toast.makeText(this, "Downloading to Downloads folder", Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Throwable t) {
+                    Toast.makeText(this, "Download failed", Toast.LENGTH_SHORT).show();
+                }
+            });
+        });
+    }
+
+    private void showCommentsDialog(CommentGroup group) {
+        List<CommentItem> items = group != null ? group.getComments() : null;
+        if (items == null || items.isEmpty()) {
+            Toast.makeText(this, "No comments yet", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        BottomSheetDialog sheet = new BottomSheetDialog(this);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable sheetBg = new GradientDrawable();
+        sheetBg.setColor(0xFF16161B);
+        sheetBg.setCornerRadii(new float[]{dp(20), dp(20), dp(20), dp(20), 0, 0, 0, 0});
+        root.setBackground(sheetBg);
+
+        // Drag handle
+        View handle = new View(this);
+        GradientDrawable handleBg = new GradientDrawable();
+        handleBg.setColor(0x44FFFFFF);
+        handleBg.setCornerRadius(dp(99));
+        handle.setBackground(handleBg);
+        LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(dp(40), dp(4));
+        hLp.gravity = Gravity.CENTER_HORIZONTAL;
+        hLp.topMargin = dp(10);
+        hLp.bottomMargin = dp(10);
+        root.addView(handle, hLp);
+
+        // Header row: Comments + count + Close
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(18), dp(4), dp(14), dp(12));
+
+        TextView title = new TextView(this);
+        String countText = "";
+        if (mCurrentPos >= 0 && mCurrentPos < mVideoIds.size()) {
+            MediaItemMetadata meta = mMetaCache.get(mVideoIds.get(mCurrentPos));
+            if (meta != null && !TextUtils.isEmpty(meta.getCommentsCount())) {
+                countText = "  " + meta.getCommentsCount();
+            }
+        }
+        title.setText("Comments" + countText);
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(18f);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView closeBtn = new TextView(this);
+        closeBtn.setText("✕");
+        closeBtn.setTextColor(Color.WHITE);
+        closeBtn.setTextSize(18f);
+        closeBtn.setPadding(dp(10), dp(4), dp(6), dp(4));
+        closeBtn.setOnClickListener(v -> sheet.dismiss());
+        header.addView(closeBtn);
+        root.addView(header);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(0x1FFFFFFF);
+        root.addView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        ScrollView scroll = new ScrollView(this);
+        int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.62f);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        list.setPadding(dp(16), dp(8), dp(16), dp(20));
+
+        int count = Math.min(items.size(), 40);
+        for (int i = 0; i < count; i++) {
+            CommentItem c = items.get(i);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding(0, dp(10), 0, dp(10));
+
+            ImageView av = new ImageView(this);
+            av.setBackground(glassCircleBg());
+            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+            avLp.rightMargin = dp(12);
+            row.addView(av, avLp);
+            if (!TextUtils.isEmpty(c.getAuthorPhoto())) {
+                Glide.with(this).load(c.getAuthorPhoto()).circleCrop().into(av);
+            }
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            String author = !TextUtils.isEmpty(c.getAuthorName()) ? c.getAuthorName() : "User";
+            String date = !TextUtils.isEmpty(c.getPublishedDate()) ? " • " + c.getPublishedDate() : "";
+            TextView metaTv = new TextView(this);
+            metaTv.setText(author + date);
+            metaTv.setTextColor(0x99FFFFFF);
+            metaTv.setTextSize(12f);
+            col.addView(metaTv);
+
+            TextView msgTv = new TextView(this);
+            msgTv.setText(!TextUtils.isEmpty(c.getMessage()) ? c.getMessage() : "");
+            msgTv.setTextColor(Color.WHITE);
+            msgTv.setTextSize(14f);
+            msgTv.setPadding(0, dp(3), 0, dp(4));
+            col.addView(msgTv);
+
+            String likes = !TextUtils.isEmpty(c.getLikeCount()) ? "👍 " + c.getLikeCount() : "";
+            String replies = !TextUtils.isEmpty(c.getReplyCount()) ? "   💬 " + c.getReplyCount() : "";
+            if (!likes.isEmpty() || !replies.isEmpty()) {
+                TextView statsTv = new TextView(this);
+                statsTv.setText((likes + replies).trim());
+                statsTv.setTextColor(0xAAFFFFFF);
+                statsTv.setTextSize(12f);
+                col.addView(statsTv);
+            }
+
+            row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            list.addView(row);
+        }
+        scroll.addView(list);
+        root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxH));
+
+        // Bottom comment composer bar
+        View div2 = new View(this);
+        div2.setBackgroundColor(0x1FFFFFFF);
+        root.addView(div2, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+
+        LinearLayout composer = new LinearLayout(this);
+        composer.setOrientation(LinearLayout.HORIZONTAL);
+        composer.setGravity(Gravity.CENTER_VERTICAL);
+        composer.setPadding(dp(12), dp(8), dp(12), dp(12));
+
+        EditText input = new EditText(this);
+        input.setHint("Add a comment...");
+        input.setHintTextColor(0x88FFFFFF);
+        input.setTextColor(Color.WHITE);
+        input.setTextSize(14f);
+        GradientDrawable inputBg = new GradientDrawable();
+        inputBg.setColor(0x22FFFFFF);
+        inputBg.setCornerRadius(dp(20));
+        input.setBackground(inputBg);
+        input.setPadding(dp(14), dp(8), dp(14), dp(8));
+
+        TextView sendBtn = new TextView(this);
+        sendBtn.setText("Send");
+        sendBtn.setTextColor(Color.BLACK);
+        sendBtn.setTextSize(13f);
+        sendBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        sendBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        GradientDrawable sendBg = new GradientDrawable();
+        sendBg.setColor(Color.WHITE);
+        sendBg.setCornerRadius(dp(20));
+        sendBtn.setBackground(sendBg);
+
+        LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        inLp.rightMargin = dp(8);
+        composer.addView(input, inLp);
+        composer.addView(sendBtn);
+        root.addView(composer);
+
+        final int activePos = mCurrentPos;
+        sendBtn.setOnClickListener(v -> {
+            String txt = input.getText() != null ? input.getText().toString().trim() : "";
+            if (txt.isEmpty() || activePos < 0 || activePos >= mVideoIds.size()) return;
+            String vid = mVideoIds.get(activePos);
+            sendBtn.setEnabled(false);
+            new Thread(() -> {
+                try {
+                    CommentItem posted = YouTubeServiceManager.instance().getCommentsService()
+                            .createCommentObserve(vid, txt)
+                            .blockingFirst();
+                    runOnUiThread(() -> {
+                        sendBtn.setEnabled(true);
+                        input.setText("");
+                        Toast.makeText(this, "Comment posted!", Toast.LENGTH_SHORT).show();
+                        if (posted != null) {
+                            TextView tv = new TextView(this);
+                            tv.setText((!TextUtils.isEmpty(posted.getAuthorName()) ? posted.getAuthorName() : "You")
+                                    + "\n" + (!TextUtils.isEmpty(posted.getMessage()) ? posted.getMessage() : txt));
+                            tv.setTextColor(Color.WHITE);
+                            tv.setTextSize(14f);
+                            tv.setPadding(0, dp(8), 0, dp(8));
+                            list.addView(tv, 0);
+                        }
+                    });
+                } catch (Throwable t) {
+                    runOnUiThread(() -> {
+                        sendBtn.setEnabled(true);
+                        Toast.makeText(this, "Sign in to post comments", Toast.LENGTH_SHORT).show();
+                    });
+                }
+            }).start();
+        });
+
+        sheet.setContentView(root);
+        sheet.show();
+    }
+
+    private void shareShort(int position) {
+        if (position < 0 || position >= mVideoIds.size()) return;
+        String url = "https://youtube.com/shorts/" + mVideoIds.get(position);
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("text/plain");
+        send.putExtra(Intent.EXTRA_TEXT, url);
+        startActivity(Intent.createChooser(send, "Share Short"));
+    }
+
+    private String pickStreamUrl(MediaItemFormatInfo info) {
+        if (info == null) return null;
+        if (info.containsHlsUrl() && !TextUtils.isEmpty(info.getHlsManifestUrl())) {
+            return info.getHlsManifestUrl();
+        }
+        List<MediaFormat> urls = info.getUrlFormats();
+        if (urls != null && !urls.isEmpty()) {
+            return urls.get(0).getUrl();
+        }
+        return null;
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (mPlayer != null) mPlayer.pause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        mHandler.removeCallbacks(mProgressTick);
+        if (mPlayer != null) {
+            mPlayer.release();
+            mPlayer = null;
+        }
+        super.onDestroy();
+    }
+
+    private class ShortsAdapter extends RecyclerView.Adapter<ShortViewHolder> {
+        @NonNull
+        @Override
+        public ShortViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+            FrameLayout container = new FrameLayout(parent.getContext());
+            container.setBackgroundColor(Color.BLACK);
+            container.setLayoutParams(new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+
+            PlayerView pv = new PlayerView(parent.getContext());
+            pv.setUseController(false);
+            pv.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
+            container.addView(pv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+
+            // Center floating heart for double-tap like animation
+            TextView heartBurst = new TextView(parent.getContext());
+            heartBurst.setText("♥");
+            heartBurst.setTextColor(0xFFFF4757);
+            heartBurst.setTextSize(88f);
+            heartBurst.setAlpha(0f);
+            heartBurst.setGravity(Gravity.CENTER);
+            container.addView(heartBurst, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER));
+
+            // Bottom dark gradient scrim for readability
+            View bottomScrim = new View(parent.getContext());
+            bottomScrim.setBackground(new GradientDrawable(
+                    GradientDrawable.Orientation.BOTTOM_TOP,
+                    new int[]{0xCC000000, 0x00000000}));
+            container.addView(bottomScrim, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(200),
+                    Gravity.BOTTOM));
+
+            ProgressBar spinner = new ProgressBar(parent.getContext());
+            spinner.setVisibility(View.GONE);
+            container.addView(spinner, new FrameLayout.LayoutParams(
+                    dp(40), dp(40), Gravity.CENTER));
+
+            // Bottom-left: Avatar + @Channel + Subscribe pill + Video title
+            LinearLayout metaBox = new LinearLayout(parent.getContext());
+            metaBox.setOrientation(LinearLayout.VERTICAL);
+
+            LinearLayout channelRow = new LinearLayout(parent.getContext());
+            channelRow.setOrientation(LinearLayout.HORIZONTAL);
+            channelRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            ImageView avatarIv = new ImageView(parent.getContext());
+            avatarIv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            avatarIv.setBackground(glassCircleBg());
+            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+            avLp.rightMargin = dp(8);
+            channelRow.addView(avatarIv, avLp);
+
+            TextView chanTv = new TextView(parent.getContext());
+            chanTv.setTextColor(Color.WHITE);
+            chanTv.setTextSize(14f);
+            chanTv.setTypeface(null, android.graphics.Typeface.BOLD);
+            chanTv.setMaxLines(1);
+            chanTv.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams chLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            chLp.rightMargin = dp(8);
+            channelRow.addView(chanTv, chLp);
+
+            TextView subBtn = new TextView(parent.getContext());
+            subBtn.setText("Subscribe");
+            subBtn.setTextColor(Color.BLACK);
+            subBtn.setTextSize(12.5f);
+            subBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+            subBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+            subBtn.setBackground(subscribePillBg(false));
+            subBtn.setVisibility(View.GONE);
+            channelRow.addView(subBtn);
+
+            metaBox.addView(channelRow);
+
+            TextView titleTv = new TextView(parent.getContext());
+            titleTv.setTextColor(Color.WHITE);
+            titleTv.setTextSize(14f);
+            titleTv.setMaxLines(2);
+            titleTv.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            tLp.topMargin = dp(8);
+            metaBox.addView(titleTv, tLp);
+
+            FrameLayout.LayoutParams metaLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM);
+            metaLp.leftMargin = dp(14);
+            metaLp.rightMargin = dp(84);
+            metaLp.bottomMargin = dp(52);
+            container.addView(metaBox, metaLp);
+
+            // Right-side vertical action stack: Like, Comment, Share
+            LinearLayout actionsCol = new LinearLayout(parent.getContext());
+            actionsCol.setOrientation(LinearLayout.VERTICAL);
+            actionsCol.setGravity(Gravity.CENTER_HORIZONTAL);
+
+            TextView likeIcon = new TextView(parent.getContext());
+            likeIcon.setText("♡");
+            likeIcon.setGravity(Gravity.CENTER);
+            likeIcon.setTextColor(Color.WHITE);
+            likeIcon.setTextSize(26f);
+
+            TextView likeLabel = new TextView(parent.getContext());
+            likeLabel.setText("Like");
+            likeLabel.setGravity(Gravity.CENTER);
+            likeLabel.setTextColor(Color.WHITE);
+            likeLabel.setTextSize(12f);
+
+            LinearLayout likeWrap = new LinearLayout(parent.getContext());
+            likeWrap.setOrientation(LinearLayout.VERTICAL);
+            likeWrap.setGravity(Gravity.CENTER);
+            likeWrap.setPadding(dp(8), dp(6), dp(8), dp(10));
+            likeWrap.addView(likeIcon);
+            likeWrap.addView(likeLabel);
+
+            TextView commentIcon = new TextView(parent.getContext());
+            commentIcon.setText("💬");
+            commentIcon.setGravity(Gravity.CENTER);
+            commentIcon.setTextColor(Color.WHITE);
+            commentIcon.setTextSize(22f);
+
+            TextView commentLabel = new TextView(parent.getContext());
+            commentLabel.setText("0");
+            commentLabel.setGravity(Gravity.CENTER);
+            commentLabel.setTextColor(Color.WHITE);
+            commentLabel.setTextSize(12f);
+
+            LinearLayout commentWrap = new LinearLayout(parent.getContext());
+            commentWrap.setOrientation(LinearLayout.VERTICAL);
+            commentWrap.setGravity(Gravity.CENTER);
+            commentWrap.setPadding(dp(8), dp(6), dp(8), dp(10));
+            commentWrap.addView(commentIcon);
+            commentWrap.addView(commentLabel);
+
+            TextView shareIcon = new TextView(parent.getContext());
+            shareIcon.setText("↗");
+            shareIcon.setGravity(Gravity.CENTER);
+            shareIcon.setTextColor(Color.WHITE);
+            shareIcon.setTextSize(24f);
+
+            TextView shareLabel = new TextView(parent.getContext());
+            shareLabel.setText("Share");
+            shareLabel.setGravity(Gravity.CENTER);
+            shareLabel.setTextColor(Color.WHITE);
+            shareLabel.setTextSize(12f);
+
+            LinearLayout shareWrap = new LinearLayout(parent.getContext());
+            shareWrap.setOrientation(LinearLayout.VERTICAL);
+            shareWrap.setGravity(Gravity.CENTER);
+            shareWrap.setPadding(dp(8), dp(6), dp(8), dp(10));
+            shareWrap.addView(shareIcon);
+            shareWrap.addView(shareLabel);
+
+            TextView dlIcon = new TextView(parent.getContext());
+            dlIcon.setText("⬇");
+            dlIcon.setGravity(Gravity.CENTER);
+            dlIcon.setTextColor(Color.WHITE);
+            dlIcon.setTextSize(22f);
+
+            TextView dlLabel = new TextView(parent.getContext());
+            dlLabel.setText("Save");
+            dlLabel.setGravity(Gravity.CENTER);
+            dlLabel.setTextColor(Color.WHITE);
+            dlLabel.setTextSize(12f);
+
+            LinearLayout dlWrap = new LinearLayout(parent.getContext());
+            dlWrap.setOrientation(LinearLayout.VERTICAL);
+            dlWrap.setGravity(Gravity.CENTER);
+            dlWrap.setPadding(dp(8), dp(6), dp(8), dp(6));
+            dlWrap.addView(dlIcon);
+            dlWrap.addView(dlLabel);
+
+            actionsCol.addView(likeWrap);
+            actionsCol.addView(commentWrap);
+            actionsCol.addView(shareWrap);
+            actionsCol.addView(dlWrap);
+
+            FrameLayout.LayoutParams actLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM | Gravity.END);
+            actLp.rightMargin = dp(10);
+            actLp.bottomMargin = dp(155);
+            container.addView(actionsCol, actLp);
+
+            return new ShortViewHolder(container, pv, spinner, heartBurst, avatarIv, titleTv, chanTv, subBtn,
+                    likeWrap, likeIcon, likeLabel, commentWrap, commentLabel, shareWrap, dlWrap);
+        }
+
+        @Override
+        public void onBindViewHolder(@NonNull ShortViewHolder holder, int position) {
+            holder.titleTv.setText(position < mTitles.size() ? mTitles.get(position) : "");
+            String ch = position < mChannels.size() ? mChannels.get(position) : "";
+            holder.chanTv.setText(!TextUtils.isEmpty(ch) ? (ch.startsWith("@") ? ch : "@" + ch) : "");
+
+            String vid = mVideoIds.get(position);
+            boolean liked = mLikedIds.contains(vid);
+            holder.likeIcon.setText(liked ? "♥" : "♡");
+            holder.likeIcon.setTextColor(liked ? 0xFFFF4757 : Color.WHITE);
+
+            MediaItemMetadata cached = mMetaCache.get(vid);
+            if (cached != null) {
+                bindMetadata(holder, position, cached);
+            } else {
+                holder.avatarIv.setImageDrawable(null);
+                holder.subBtn.setVisibility(View.GONE);
+                holder.likeLabel.setText(liked ? "Liked" : "Like");
+                holder.commentLabel.setText("0");
+            }
+
+            holder.avatarIv.setOnClickListener(v -> openChannel(holder.getBindingAdapterPosition()));
+            holder.chanTv.setOnClickListener(v -> openChannel(holder.getBindingAdapterPosition()));
+            holder.subBtn.setOnClickListener(v -> toggleSubscribe(holder.getBindingAdapterPosition(), holder.subBtn));
+            holder.likeWrap.setOnClickListener(v -> toggleLike(holder.getBindingAdapterPosition(), holder.likeIcon, holder.likeLabel));
+            holder.commentWrap.setOnClickListener(v -> openComments(holder.getBindingAdapterPosition()));
+            holder.shareWrap.setOnClickListener(v -> shareShort(holder.getBindingAdapterPosition()));
+            holder.dlWrap.setOnClickListener(v -> downloadShort(holder.getBindingAdapterPosition()));
+
+            GestureDetector gd = new GestureDetector(ShortsReelActivity.this,
+                    new GestureDetector.SimpleOnGestureListener() {
+                        @Override
+                        public boolean onSingleTapConfirmed(@NonNull MotionEvent e) {
+                            if (mPlayer != null) {
+                                if (mPlayer.isPlaying()) mPlayer.pause();
+                                else mPlayer.play();
+                            }
+                            return true;
+                        }
+
+                        @Override
+                        public boolean onDoubleTap(@NonNull MotionEvent e) {
+                            int pos = holder.getBindingAdapterPosition();
+                            if (pos >= 0 && pos < mVideoIds.size() && !mLikedIds.contains(mVideoIds.get(pos))) {
+                                toggleLike(pos, holder.likeIcon, holder.likeLabel);
+                            }
+                            holder.heartBurst.setScaleX(0.4f);
+                            holder.heartBurst.setScaleY(0.4f);
+                            holder.heartBurst.setAlpha(1f);
+                            holder.heartBurst.animate()
+                                    .scaleX(1.25f)
+                                    .scaleY(1.25f)
+                                    .alpha(0f)
+                                    .setDuration(550)
+                                    .start();
+                            return true;
+                        }
+
+                        @Override
+                        public boolean onDown(@NonNull MotionEvent e) {
+                            return true;
+                        }
+                    });
+            holder.playerView.setOnTouchListener((v, event) -> gd.onTouchEvent(event));
+
+            if (position == mCurrentPos) {
+                holder.playerView.setPlayer(mPlayer);
+            } else {
+                holder.playerView.setPlayer(null);
+            }
+        }
+
+        @Override
+        public int getItemCount() {
+            return mVideoIds.size();
+        }
+    }
+
+    private static class ShortViewHolder extends RecyclerView.ViewHolder {
+        final PlayerView playerView;
+        final ProgressBar spinner;
+        final TextView heartBurst;
+        final ImageView avatarIv;
+        final TextView titleTv;
+        final TextView chanTv;
+        final TextView subBtn;
+        final View likeWrap;
+        final TextView likeIcon;
+        final TextView likeLabel;
+        final View commentWrap;
+        final TextView commentLabel;
+        final View shareWrap;
+        final View dlWrap;
+
+        ShortViewHolder(View itemView, PlayerView pv, ProgressBar sp, TextView hb, ImageView av, TextView t, TextView c,
+                        TextView sub, View lw, TextView li, TextView ll, View cw, TextView cl, View sw, View dw) {
+            super(itemView);
+            playerView = pv;
+            spinner = sp;
+            heartBurst = hb;
+            avatarIv = av;
+            titleTv = t;
+            chanTv = c;
+            subBtn = sub;
+            likeWrap = lw;
+            likeIcon = li;
+            likeLabel = ll;
+            commentWrap = cw;
+            commentLabel = cl;
+            shareWrap = sw;
+            dlWrap = dw;
+        }
+    }
+}
