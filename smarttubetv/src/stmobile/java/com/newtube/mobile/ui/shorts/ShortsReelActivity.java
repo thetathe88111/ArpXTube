@@ -30,6 +30,7 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.database.StandaloneDatabaseProvider;
@@ -295,8 +296,8 @@ public class ShortsReelActivity extends AppCompatActivity {
     private ExoPlayer buildPlayer() {
         DefaultTrackSelector trackSelector = new DefaultTrackSelector(this);
         trackSelector.setParameters(trackSelector.buildUponParameters()
-                .setMaxVideoSize(1280, 1280)
-                .setMinVideoSize(480, 480));
+                .setMaxVideoSize(1280, 1920)
+                .setMinVideoSize(640, 640));
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
                 .setBufferDurationsMs(1500, 12000, 250, 500)
                 .build();
@@ -378,7 +379,7 @@ public class ShortsReelActivity extends AppCompatActivity {
                     try {
                         MediaItemFormatInfo formatInfo = YouTubeServiceManager.instance()
                                 .getMediaItemService().getFormatInfo(vid);
-                        String streamUrl = pickStreamUrl(formatInfo);
+                        String streamUrl = pickStreamUrl(formatInfo, vid);
                         if (!TextUtils.isEmpty(streamUrl)) {
                             mUrlCache.put(vid, streamUrl);
                             runOnUiThread(() -> {
@@ -425,7 +426,7 @@ public class ShortsReelActivity extends AppCompatActivity {
             mNextPreparedPos = position;
             mNextPlayer.stop();
             mNextPlayer.clearMediaItems();
-            mNextPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(cachedUrl)));
+            mNextPlayer.setMediaItem(buildMediaItem(cachedUrl));
             mNextPlayer.setPlayWhenReady(false);
             mNextPlayer.prepare();
         } else {
@@ -433,7 +434,7 @@ public class ShortsReelActivity extends AppCompatActivity {
                 try {
                     MediaItemFormatInfo info = YouTubeServiceManager.instance()
                             .getMediaItemService().getFormatInfo(vid);
-                    String url = pickStreamUrl(info);
+                    String url = pickStreamUrl(info, vid);
                     if (!TextUtils.isEmpty(url)) {
                         mUrlCache.put(vid, url);
                         runOnUiThread(() -> {
@@ -441,7 +442,7 @@ public class ShortsReelActivity extends AppCompatActivity {
                                 mNextPreparedPos = position;
                                 mNextPlayer.stop();
                                 mNextPlayer.clearMediaItems();
-                                mNextPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(url)));
+                                mNextPlayer.setMediaItem(buildMediaItem(url));
                                 mNextPlayer.setPlayWhenReady(false);
                                 mNextPlayer.prepare();
                             }
@@ -452,9 +453,19 @@ public class ShortsReelActivity extends AppCompatActivity {
         }
     }
 
+    private MediaItem buildMediaItem(String url) {
+        if (url != null && url.endsWith(".mpd")) {
+            return new MediaItem.Builder()
+                    .setUri(Uri.parse(url))
+                    .setMimeType(MimeTypes.APPLICATION_MPD)
+                    .build();
+        }
+        return MediaItem.fromUri(Uri.parse(url));
+    }
+
     private void startStream(int position, String streamUrl) {
         if (mPlayer == null || isFinishing() || isDestroyed() || mCurrentPos != position) return;
-        mPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)));
+        mPlayer.setMediaItem(buildMediaItem(streamUrl));
         mPlayer.prepare();
         mPlayer.setPlayWhenReady(true);
     }
@@ -467,7 +478,7 @@ public class ShortsReelActivity extends AppCompatActivity {
             try {
                 MediaItemFormatInfo info = YouTubeServiceManager.instance()
                         .getMediaItemService().getFormatInfo(vid);
-                String url = pickStreamUrl(info);
+                String url = pickStreamUrl(info, vid);
                 if (!TextUtils.isEmpty(url)) {
                     mUrlCache.put(vid, url);
                 }
@@ -900,9 +911,28 @@ public class ShortsReelActivity extends AppCompatActivity {
         startActivity(Intent.createChooser(send, "Share Short"));
     }
 
-    private String pickStreamUrl(MediaItemFormatInfo info) {
+    private String pickStreamUrl(MediaItemFormatInfo info, String videoId) {
         if (info == null) return null;
-        // Prefer HLS manifest first because YouTube HLS provides crisp 720p/1080p adaptive streams
+        // Prefer DASH MPD manifest so Shorts play in true 720p/1080p HD (urlFormats is often 360p only)
+        if (info.containsDashFormats()) {
+            try (java.io.InputStream mpd = info.createMpdStream()) {
+                if (mpd != null) {
+                    java.io.File dir = new java.io.File(getCacheDir(), "shorts_mpd");
+                    if (!dir.exists()) dir.mkdirs();
+                    java.io.File outFile = new java.io.File(dir, videoId + ".mpd");
+                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(outFile)) {
+                        byte[] buf = new byte[8192];
+                        int r;
+                        while ((r = mpd.read(buf)) != -1) {
+                            fos.write(buf, 0, r);
+                        }
+                    }
+                    if (outFile.length() > 0) {
+                        return Uri.fromFile(outFile).toString();
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
         if (info.containsHlsUrl() && !TextUtils.isEmpty(info.getHlsManifestUrl())) {
             return info.getHlsManifestUrl();
         }
