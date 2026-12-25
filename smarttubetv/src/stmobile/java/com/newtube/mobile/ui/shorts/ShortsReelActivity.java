@@ -34,6 +34,7 @@ import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.database.StandaloneDatabaseProvider;
+import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
@@ -81,6 +82,7 @@ public class ShortsReelActivity extends AppCompatActivity {
     private final Set<String> mLikedIds = new HashSet<>();
     private final Map<String, MediaItemMetadata> mMetaCache = new HashMap<>();
     private final Map<String, String> mUrlCache = new HashMap<>();
+    private final Map<String, String> mFallbackUrlCache = new HashMap<>();
     private final Set<String> mSubscribedChannels = new HashSet<>();
 
     private RecyclerView mRecyclerView;
@@ -277,7 +279,13 @@ public class ShortsReelActivity extends AppCompatActivity {
         @Override
         public void onPlayerError(@NonNull PlaybackException error) {
             if (mCurrentPos >= 0 && mCurrentPos < mVideoIds.size()) {
-                mUrlCache.remove(mVideoIds.get(mCurrentPos));
+                String vid = mVideoIds.get(mCurrentPos);
+                mUrlCache.remove(vid);
+                String fb = mFallbackUrlCache.remove(vid);
+                if (!TextUtils.isEmpty(fb)) {
+                    mUrlCache.put(vid, fb);
+                    startStream(mCurrentPos, fb);
+                }
             }
         }
     };
@@ -303,9 +311,10 @@ public class ShortsReelActivity extends AppCompatActivity {
                 .build();
         DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
                 .setAllowCrossProtocolRedirects(true);
+        DefaultDataSource.Factory upstreamFactory = new DefaultDataSource.Factory(this, httpFactory);
         CacheDataSource.Factory cacheFactory = new CacheDataSource.Factory()
                 .setCache(getShortsCache())
-                .setUpstreamDataSourceFactory(httpFactory)
+                .setUpstreamDataSourceFactory(upstreamFactory)
                 .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
         ExoPlayer p = new ExoPlayer.Builder(this)
                 .setMediaSourceFactory(new DefaultMediaSourceFactory(cacheFactory))
@@ -913,7 +922,26 @@ public class ShortsReelActivity extends AppCompatActivity {
 
     private String pickStreamUrl(MediaItemFormatInfo info, String videoId) {
         if (info == null) return null;
-        // Prefer DASH MPD manifest so Shorts play in true 720p/1080p HD (urlFormats is often 360p only)
+        // Save direct HLS/MP4 fallback in case DASH MPD fails on any device
+        String directFallback = null;
+        if (info.containsHlsUrl() && !TextUtils.isEmpty(info.getHlsManifestUrl())) {
+            directFallback = info.getHlsManifestUrl();
+        } else if (info.getUrlFormats() != null && !info.getUrlFormats().isEmpty()) {
+            MediaFormat best = null;
+            int bestH = -1;
+            for (MediaFormat f : info.getUrlFormats()) {
+                if (f != null && !TextUtils.isEmpty(f.getUrl()) && f.getHeight() > bestH) {
+                    bestH = f.getHeight();
+                    best = f;
+                }
+            }
+            if (best != null) directFallback = best.getUrl();
+        }
+        if (!TextUtils.isEmpty(directFallback) && !TextUtils.isEmpty(videoId)) {
+            mFallbackUrlCache.put(videoId, directFallback);
+        }
+
+        // Prefer DASH MPD manifest so Shorts play in true 720p/1080p HD
         if (info.containsDashFormats()) {
             try (java.io.InputStream mpd = info.createMpdStream()) {
                 if (mpd != null) {
@@ -933,30 +961,7 @@ public class ShortsReelActivity extends AppCompatActivity {
                 }
             } catch (Throwable ignored) {}
         }
-        if (info.containsHlsUrl() && !TextUtils.isEmpty(info.getHlsManifestUrl())) {
-            return info.getHlsManifestUrl();
-        }
-        List<MediaFormat> urls = info.getUrlFormats();
-        if (urls != null && !urls.isEmpty()) {
-            MediaFormat best = null;
-            int bestH = -1;
-            for (MediaFormat f : urls) {
-                if (f != null && !TextUtils.isEmpty(f.getUrl())) {
-                    int h = f.getHeight();
-                    if (h >= 720 && h <= 1080) {
-                        return f.getUrl();
-                    }
-                    if (h > bestH) {
-                        bestH = h;
-                        best = f;
-                    }
-                }
-            }
-            if (best != null) {
-                return best.getUrl();
-            }
-        }
-        return null;
+        return directFallback;
     }
 
     private int dp(int v) {
