@@ -30,7 +30,9 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
@@ -70,6 +72,7 @@ public class ShortsReelActivity extends AppCompatActivity {
     private final List<String> mChannels = new ArrayList<>();
     private final Set<String> mLikedIds = new HashSet<>();
     private final Map<String, MediaItemMetadata> mMetaCache = new HashMap<>();
+    private final Map<String, String> mUrlCache = new HashMap<>();
     private final Set<String> mSubscribedChannels = new HashSet<>();
 
     private RecyclerView mRecyclerView;
@@ -114,14 +117,55 @@ public class ShortsReelActivity extends AppCompatActivity {
         if (titles != null) mTitles.addAll(titles);
         if (channels != null) mChannels.addAll(channels);
 
-        mPlayer = new ExoPlayer.Builder(this).build();
+        DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
+                .setBufferDurationsMs(1500, 10000, 350, 700)
+                .build();
+        mPlayer = new ExoPlayer.Builder(this)
+                .setLoadControl(loadControl)
+                .build();
         mPlayer.setRepeatMode(Player.REPEAT_MODE_ONE);
+        mPlayer.addListener(new Player.Listener() {
+            @Override
+            public void onRenderedFirstFrame() {
+                RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(mCurrentPos);
+                if (vh instanceof ShortViewHolder) {
+                    ((ShortViewHolder) vh).thumbIv.setVisibility(View.GONE);
+                    ((ShortViewHolder) vh).spinner.setVisibility(View.GONE);
+                }
+            }
+
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(mCurrentPos);
+                if (vh instanceof ShortViewHolder) {
+                    ShortViewHolder svh = (ShortViewHolder) vh;
+                    if (playbackState == Player.STATE_READY) {
+                        svh.spinner.setVisibility(View.GONE);
+                    } else if (playbackState == Player.STATE_BUFFERING) {
+                        svh.spinner.setVisibility(View.VISIBLE);
+                    }
+                }
+            }
+
+            @Override
+            public void onPlayerError(@NonNull PlaybackException error) {
+                RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(mCurrentPos);
+                if (vh instanceof ShortViewHolder) {
+                    ((ShortViewHolder) vh).spinner.setVisibility(View.GONE);
+                }
+                if (mCurrentPos >= 0 && mCurrentPos < mVideoIds.size()) {
+                    mUrlCache.remove(mVideoIds.get(mCurrentPos));
+                }
+            }
+        });
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
 
         mRecyclerView = new RecyclerView(this);
         mRecyclerView.setBackgroundColor(Color.BLACK);
+        mRecyclerView.setHasFixedSize(true);
+        mRecyclerView.setItemViewCacheSize(3);
         mLayoutManager = new LinearLayoutManager(this, RecyclerView.VERTICAL, false);
         mRecyclerView.setLayoutManager(mLayoutManager);
         mSnapHelper = new PagerSnapHelper();
@@ -257,27 +301,40 @@ public class ShortsReelActivity extends AppCompatActivity {
         mPlayer.clearMediaItems();
 
         String vid = mVideoIds.get(position);
-        Video v = new Video();
-        v.videoId = vid;
-
-        MediaServiceManager.instance().loadFormatInfo(v, formatInfo -> {
-            if (isFinishing() || isDestroyed() || mCurrentPos != position) return;
-            String streamUrl = pickStreamUrl(formatInfo);
-            if (streamUrl != null) {
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed() || mCurrentPos != position) return;
-                    mPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)));
-                    mPlayer.prepare();
-                    mPlayer.setPlayWhenReady(true);
-                    RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(position);
-                    if (vh instanceof ShortViewHolder) {
-                        ((ShortViewHolder) vh).spinner.setVisibility(View.GONE);
+        String cachedUrl = mUrlCache.get(vid);
+        if (!TextUtils.isEmpty(cachedUrl)) {
+            startStream(position, cachedUrl);
+        } else {
+            new Thread(() -> {
+                try {
+                    MediaItemFormatInfo formatInfo = YouTubeServiceManager.instance()
+                            .getMediaItemService().getFormatInfo(vid);
+                    String streamUrl = pickStreamUrl(formatInfo);
+                    if (!TextUtils.isEmpty(streamUrl)) {
+                        mUrlCache.put(vid, streamUrl);
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !isDestroyed() && mCurrentPos == position) {
+                                startStream(position, streamUrl);
+                            }
+                        });
+                    } else {
+                        runOnUiThread(() -> {
+                            RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(position);
+                            if (vh instanceof ShortViewHolder) {
+                                ((ShortViewHolder) vh).spinner.setVisibility(View.GONE);
+                            }
+                        });
                     }
-                });
-            }
-        });
+                } catch (Throwable ignored) {}
+            }).start();
+        }
+
+        // Preload next Short URL in background so next swipe starts instantly
+        preloadUrl(position + 1);
 
         // Load metadata (avatar, subscribe state, like/comment counts)
+        Video v = new Video();
+        v.videoId = vid;
         if (!mMetaCache.containsKey(vid)) {
             MediaServiceManager.instance().loadMetadata(v, metadata -> {
                 if (metadata == null || isFinishing() || isDestroyed()) return;
@@ -293,6 +350,29 @@ public class ShortsReelActivity extends AppCompatActivity {
                 });
             });
         }
+    }
+
+    private void startStream(int position, String streamUrl) {
+        if (mPlayer == null || isFinishing() || isDestroyed() || mCurrentPos != position) return;
+        mPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)));
+        mPlayer.prepare();
+        mPlayer.setPlayWhenReady(true);
+    }
+
+    private void preloadUrl(int position) {
+        if (position < 0 || position >= mVideoIds.size()) return;
+        String vid = mVideoIds.get(position);
+        if (mUrlCache.containsKey(vid)) return;
+        new Thread(() -> {
+            try {
+                MediaItemFormatInfo info = YouTubeServiceManager.instance()
+                        .getMediaItemService().getFormatInfo(vid);
+                String url = pickStreamUrl(info);
+                if (!TextUtils.isEmpty(url)) {
+                    mUrlCache.put(vid, url);
+                }
+            } catch (Throwable ignored) {}
+        }).start();
     }
 
     private void bindMetadata(ShortViewHolder holder, int position, MediaItemMetadata meta) {
@@ -680,12 +760,21 @@ public class ShortsReelActivity extends AppCompatActivity {
 
     private String pickStreamUrl(MediaItemFormatInfo info) {
         if (info == null) return null;
-        if (info.containsHlsUrl() && !TextUtils.isEmpty(info.getHlsManifestUrl())) {
-            return info.getHlsManifestUrl();
-        }
         List<MediaFormat> urls = info.getUrlFormats();
         if (urls != null && !urls.isEmpty()) {
-            return urls.get(0).getUrl();
+            // Prefer muxed MP4 stream for fastest, most reliable mobile Shorts playback
+            for (MediaFormat f : urls) {
+                if (f != null && !TextUtils.isEmpty(f.getUrl())
+                        && f.getMimeType() != null && f.getMimeType().contains("mp4")) {
+                    return f.getUrl();
+                }
+            }
+            if (!TextUtils.isEmpty(urls.get(0).getUrl())) {
+                return urls.get(0).getUrl();
+            }
+        }
+        if (info.containsHlsUrl() && !TextUtils.isEmpty(info.getHlsManifestUrl())) {
+            return info.getHlsManifestUrl();
         }
         return null;
     }
@@ -724,6 +813,13 @@ public class ShortsReelActivity extends AppCompatActivity {
             pv.setUseController(false);
             pv.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
             container.addView(pv, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+
+            // Instant thumbnail placeholder so there is zero black screen while buffering
+            ImageView thumbIv = new ImageView(parent.getContext());
+            thumbIv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            container.addView(thumbIv, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -906,7 +1002,7 @@ public class ShortsReelActivity extends AppCompatActivity {
             actLp.bottomMargin = dp(155);
             container.addView(actionsCol, actLp);
 
-            return new ShortViewHolder(container, pv, spinner, heartBurst, avatarIv, titleTv, chanTv, subBtn,
+            return new ShortViewHolder(container, pv, thumbIv, spinner, heartBurst, avatarIv, titleTv, chanTv, subBtn,
                     likeWrap, likeIcon, likeLabel, commentWrap, commentLabel, shareWrap, dlWrap);
         }
 
@@ -917,6 +1013,11 @@ public class ShortsReelActivity extends AppCompatActivity {
             holder.chanTv.setText(!TextUtils.isEmpty(ch) ? (ch.startsWith("@") ? ch : "@" + ch) : "");
 
             String vid = mVideoIds.get(position);
+            holder.thumbIv.setVisibility(position == mCurrentPos && mPlayer != null && mPlayer.isPlaying()
+                    ? View.GONE : View.VISIBLE);
+            Glide.with(ShortsReelActivity.this)
+                    .load("https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg")
+                    .into(holder.thumbIv);
             boolean liked = mLikedIds.contains(vid);
             holder.likeIcon.setText(liked ? "♥" : "♡");
             holder.likeIcon.setTextColor(liked ? 0xFFFF4757 : Color.WHITE);
@@ -990,6 +1091,7 @@ public class ShortsReelActivity extends AppCompatActivity {
 
     private static class ShortViewHolder extends RecyclerView.ViewHolder {
         final PlayerView playerView;
+        final ImageView thumbIv;
         final ProgressBar spinner;
         final TextView heartBurst;
         final ImageView avatarIv;
@@ -1004,10 +1106,11 @@ public class ShortsReelActivity extends AppCompatActivity {
         final View shareWrap;
         final View dlWrap;
 
-        ShortViewHolder(View itemView, PlayerView pv, ProgressBar sp, TextView hb, ImageView av, TextView t, TextView c,
+        ShortViewHolder(View itemView, PlayerView pv, ImageView ti, ProgressBar sp, TextView hb, ImageView av, TextView t, TextView c,
                         TextView sub, View lw, TextView li, TextView ll, View cw, TextView cl, View sw, View dw) {
             super(itemView);
             playerView = pv;
+            thumbIv = ti;
             spinner = sp;
             heartBurst = hb;
             avatarIv = av;
