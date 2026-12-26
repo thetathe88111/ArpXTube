@@ -29,6 +29,7 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.widget.NestedScrollView;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
@@ -50,11 +51,13 @@ import androidx.recyclerview.widget.PagerSnapHelper;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.bumptech.glide.Glide;
+import com.google.android.material.bottomsheet.BottomSheetBehavior;
 import com.google.android.material.bottomsheet.BottomSheetDialog;
 import com.liskovsoft.mediaserviceinterfaces.MediaItemService;
 import com.liskovsoft.mediaserviceinterfaces.data.CommentGroup;
 import com.liskovsoft.mediaserviceinterfaces.data.CommentItem;
 import com.liskovsoft.mediaserviceinterfaces.data.MediaFormat;
+import com.liskovsoft.mediaserviceinterfaces.data.MediaGroup;
 import com.liskovsoft.mediaserviceinterfaces.data.MediaItemFormatInfo;
 import com.liskovsoft.mediaserviceinterfaces.data.MediaItemMetadata;
 import com.liskovsoft.smartyoutubetv2.common.app.models.data.Video;
@@ -92,6 +95,8 @@ public class ShortsReelActivity extends AppCompatActivity {
     private ExoPlayer mNextPlayer;
     private int mNextPreparedPos = -1;
     private static SimpleCache sShortsCache;
+    private MediaGroup mLastShortsGroup;
+    private boolean mLoadingMoreShorts;
     private ProgressBar mBottomProgress;
     private int mCurrentPos = -1;
 
@@ -140,7 +145,7 @@ public class ShortsReelActivity extends AppCompatActivity {
         mRecyclerView = new RecyclerView(this);
         mRecyclerView.setBackgroundColor(Color.BLACK);
         mRecyclerView.setHasFixedSize(true);
-        mRecyclerView.setItemViewCacheSize(5);
+        mRecyclerView.setItemViewCacheSize(6);
         mLayoutManager = new LinearLayoutManager(this, RecyclerView.VERTICAL, false);
         mRecyclerView.setLayoutManager(mLayoutManager);
         mSnapHelper = new PagerSnapHelper();
@@ -407,6 +412,11 @@ public class ShortsReelActivity extends AppCompatActivity {
         preloadUrl(position + 2);
         preloadUrl(position + 3);
 
+        // Endless Shorts: fetch more Shorts when within 6 items of the end
+        if (position >= mVideoIds.size() - 6) {
+            loadMoreShorts();
+        }
+
         // Load metadata (avatar, subscribe state, like/comment counts)
         Video v = new Video();
         v.videoId = vid;
@@ -425,6 +435,51 @@ public class ShortsReelActivity extends AppCompatActivity {
                 });
             });
         }
+    }
+
+    private void loadMoreShorts() {
+        if (mLoadingMoreShorts) return;
+        mLoadingMoreShorts = true;
+        new Thread(() -> {
+            try {
+                com.liskovsoft.mediaserviceinterfaces.ContentService cs =
+                        YouTubeServiceManager.instance().getContentService();
+                MediaGroup group = (mLastShortsGroup == null)
+                        ? cs.getShortsObserve().blockingFirst()
+                        : cs.continueGroup(mLastShortsGroup);
+                if (group != null) {
+                    mLastShortsGroup = group;
+                    List<com.liskovsoft.mediaserviceinterfaces.data.MediaItem> items = group.getMediaItems();
+                    if (items != null && !items.isEmpty()) {
+                        List<String> newIds = new ArrayList<>();
+                        List<String> newTitles = new ArrayList<>();
+                        List<String> newChans = new ArrayList<>();
+                        for (com.liskovsoft.mediaserviceinterfaces.data.MediaItem it : items) {
+                            if (it != null && !TextUtils.isEmpty(it.getVideoId()) && !mVideoIds.contains(it.getVideoId())) {
+                                newIds.add(it.getVideoId());
+                                newTitles.add(it.getTitle() != null ? it.getTitle() : "");
+                                newChans.add(it.getAuthor() != null ? it.getAuthor() : "");
+                            }
+                        }
+                        if (!newIds.isEmpty()) {
+                            runOnUiThread(() -> {
+                                if (isFinishing() || isDestroyed()) return;
+                                int start = mVideoIds.size();
+                                mVideoIds.addAll(newIds);
+                                mTitles.addAll(newTitles);
+                                mChannels.addAll(newChans);
+                                if (mRecyclerView.getAdapter() != null) {
+                                    mRecyclerView.getAdapter().notifyItemRangeInserted(start, newIds.size());
+                                }
+                            });
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                mLoadingMoreShorts = false;
+            }
+        }).start();
     }
 
     private void prewarmNextPlayer(int position) {
@@ -649,8 +704,27 @@ public class ShortsReelActivity extends AppCompatActivity {
         v.videoId = vid;
         MediaServiceManager.instance().loadFormatInfo(v, info -> {
             String url = null;
-            if (info != null && info.getUrlFormats() != null && !info.getUrlFormats().isEmpty()) {
-                url = info.getUrlFormats().get(0).getUrl();
+            if (info != null) {
+                if (info.getUrlFormats() != null && !info.getUrlFormats().isEmpty()) {
+                    MediaFormat best = null;
+                    int bestH = -1;
+                    for (MediaFormat f : info.getUrlFormats()) {
+                        if (f != null && !TextUtils.isEmpty(f.getUrl()) && f.getHeight() > bestH) {
+                            bestH = f.getHeight();
+                            best = f;
+                        }
+                    }
+                    if (best != null) url = best.getUrl();
+                }
+                if (TextUtils.isEmpty(url) && info.getAdaptiveFormats() != null) {
+                    for (MediaFormat f : info.getAdaptiveFormats()) {
+                        if (f != null && !TextUtils.isEmpty(f.getUrl())
+                                && f.getMimeType() != null && f.getMimeType().contains("video/mp4")) {
+                            url = f.getUrl();
+                            break;
+                        }
+                    }
+                }
             }
             final String dlUrl = url;
             runOnUiThread(() -> {
@@ -661,6 +735,7 @@ public class ShortsReelActivity extends AppCompatActivity {
                 try {
                     DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
                     DownloadManager.Request req = new DownloadManager.Request(Uri.parse(dlUrl));
+                    req.addRequestHeader("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0 Mobile Safari/537.36");
                     String rawTitle = position < mTitles.size() ? mTitles.get(position) : "short";
                     String safeTitle = rawTitle.replaceAll("[^a-zA-Z0-9._-]", "_");
                     if (safeTitle.length() > 40) safeTitle = safeTitle.substring(0, 40);
@@ -738,8 +813,9 @@ public class ShortsReelActivity extends AppCompatActivity {
         divider.setBackgroundColor(0x1FFFFFFF);
         root.addView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
 
-        ScrollView scroll = new ScrollView(this);
-        int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.62f);
+        NestedScrollView scroll = new NestedScrollView(this);
+        scroll.setNestedScrollingEnabled(true);
+        int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.65f);
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(dp(16), dp(8), dp(16), dp(20));
@@ -859,6 +935,8 @@ public class ShortsReelActivity extends AppCompatActivity {
         });
 
         sheet.setContentView(root);
+        sheet.getBehavior().setState(BottomSheetBehavior.STATE_EXPANDED);
+        sheet.getBehavior().setSkipCollapsed(true);
         sheet.show();
     }
 
@@ -1186,9 +1264,9 @@ public class ShortsReelActivity extends AppCompatActivity {
             FrameLayout.LayoutParams actLp = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.BOTTOM | Gravity.END);
-            actLp.rightMargin = dp(18);
-            actLp.bottomMargin = dp(155);
+                    Gravity.BOTTOM | Gravity.START);
+            actLp.leftMargin = dp(8);
+            actLp.bottomMargin = dp(135);
             container.addView(actionsCol, actLp);
 
             return new ShortViewHolder(container, pv, thumbIv, spinner, heartBurst, avatarIv, titleTv, chanTv, subBtn,
