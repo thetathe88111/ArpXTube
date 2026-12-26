@@ -360,7 +360,7 @@ public class ShortsReelActivity extends AppCompatActivity {
                 .setMaxVideoSize(1280, 1920)
                 .setMinVideoSize(640, 640));
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(1000, 10000, 150, 350)
+                .setBufferDurationsMs(600, 8000, 100, 250)
                 .build();
         DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
                 .setAllowCrossProtocolRedirects(true);
@@ -455,10 +455,11 @@ public class ShortsReelActivity extends AppCompatActivity {
             }
         }
 
-        // Pre-warm next ExoPlayer + preload next 3 URLs so next swipe starts in 0ms
+        // Pre-warm next ExoPlayer + preload next 4 URLs so next swipe starts with zero delay
         prewarmNextPlayer(position + 1);
         preloadUrl(position + 2);
         preloadUrl(position + 3);
+        preloadUrl(position + 4);
 
         if (mSeekBar != null) {
             mSeekBar.setAlpha(1f);
@@ -472,6 +473,7 @@ public class ShortsReelActivity extends AppCompatActivity {
         // Load metadata (avatar, subscribe state, like/comment counts) without cancelling other items
         fetchMetadata(position);
         fetchMetadata(position + 1);
+        fetchMetadata(position + 2);
     }
 
     private void fetchMetadata(int position) {
@@ -480,18 +482,22 @@ public class ShortsReelActivity extends AppCompatActivity {
         if (mMetaCache.containsKey(vid)) return;
         new Thread(() -> {
             try {
-                MediaItemMetadata metadata = YouTubeServiceManager.instance()
-                        .getMediaItemService().getMetadata(vid);
+                MediaItemService svc = YouTubeServiceManager.instance().getMediaItemService();
+                MediaItemMetadata metadata = svc.getMetadata(vid);
+                if (metadata == null) {
+                    metadata = svc.getMetadataObserve(vid).blockingFirst();
+                }
                 if (metadata == null || isFinishing() || isDestroyed()) return;
-                mMetaCache.put(vid, metadata);
-                if (metadata.isSubscribed() && !TextUtils.isEmpty(metadata.getChannelId())) {
-                    mSubscribedChannels.add(metadata.getChannelId());
+                final MediaItemMetadata finalMeta = metadata;
+                mMetaCache.put(vid, finalMeta);
+                if (finalMeta.isSubscribed() && !TextUtils.isEmpty(finalMeta.getChannelId())) {
+                    mSubscribedChannels.add(finalMeta.getChannelId());
                 }
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(position);
                     if (vh instanceof ShortViewHolder) {
-                        bindMetadata((ShortViewHolder) vh, position, metadata);
+                        bindMetadata((ShortViewHolder) vh, position, finalMeta);
                     }
                 });
             } catch (Throwable ignored) {}
@@ -651,13 +657,16 @@ public class ShortsReelActivity extends AppCompatActivity {
     }
 
     private String bumpCountString(String raw, int delta) {
+        if (TextUtils.isEmpty(raw)) return delta > 0 ? "1" : "0";
+        String trimmed = raw.trim();
         try {
-            long val = Long.parseLong(raw.replaceAll("[^0-9]", ""));
-            if (raw.matches("^[0-9,]+$")) {
+            String digitsOnly = trimmed.replace(",", "");
+            if (digitsOnly.matches("^[0-9]+$")) {
+                long val = Long.parseLong(digitsOnly);
                 return String.valueOf(Math.max(0, val + delta));
             }
         } catch (Throwable ignored) {}
-        return raw;
+        return delta > 0 ? trimmed + " +1" : trimmed;
     }
 
     private void toggleLike(int position, TextView likeIcon, TextView likeLabel) {
@@ -1105,6 +1114,24 @@ public class ShortsReelActivity extends AppCompatActivity {
         });
         actRow.addView(likeBtn);
 
+        TextView dislikeBtn = new TextView(this);
+        dislikeBtn.setText("👎");
+        dislikeBtn.setTextColor(0x99FFFFFF);
+        dislikeBtn.setTextSize(12.5f);
+        dislikeBtn.setPadding(0, dp(4), dp(16), dp(4));
+        dislikeBtn.setOnClickListener(v -> {
+            dislikeBtn.setTextColor(0xFFFF6B81);
+            if (!TextUtils.isEmpty(commentId)) {
+                new Thread(() -> {
+                    try {
+                        YouTubeServiceManager.instance().getCommentsService()
+                                .toggleDislikeObserve(commentId).blockingFirst();
+                    } catch (Throwable ignored) {}
+                }).start();
+            }
+        });
+        actRow.addView(dislikeBtn);
+
         TextView replyBtn = new TextView(this);
         replyBtn.setText(!TextUtils.isEmpty(replyCount) ? "💬 " + replyCount + "  Reply" : "💬 Reply");
         replyBtn.setTextColor(0xCCFFFFFF);
@@ -1457,8 +1484,9 @@ public class ShortsReelActivity extends AppCompatActivity {
             } else {
                 holder.avatarIv.setImageDrawable(null);
                 holder.subBtn.setVisibility(View.GONE);
-                holder.likeLabel.setText(liked ? "Liked" : "Like");
+                holder.likeLabel.setText(liked ? "1" : "Like");
                 holder.commentLabel.setText("0");
+                fetchMetadata(position);
             }
 
             holder.avatarIv.setOnClickListener(v -> openChannel(holder.getBindingAdapterPosition()));

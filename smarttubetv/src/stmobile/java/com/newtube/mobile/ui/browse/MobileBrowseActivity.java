@@ -1300,6 +1300,8 @@ public class MobileBrowseActivity extends MobileActivity
         mBottomNav.post(() -> {
             ViewGroup menuView = (ViewGroup) mBottomNav.getChildAt(0);
             if (menuView == null) return;
+            int shortsId = MediaGroup.TYPE_SHORTS + ITEM_ID_OFFSET;
+            int historyId = MediaGroup.TYPE_HISTORY + ITEM_ID_OFFSET;
             for (int i = 0; i < menuView.getChildCount(); i++) {
                 View item = menuView.getChildAt(i);
                 if (item != null && item.getTag(R.id.mobile_bottom_nav) == null) {
@@ -1307,13 +1309,24 @@ public class MobileBrowseActivity extends MobileActivity
                     View target = item.findViewById(com.google.android.material.R.id.navigation_bar_item_icon_view);
                     if (target == null) target = item;
                     target.setLayerType(View.LAYER_TYPE_HARDWARE, null);
-                    android.animation.ObjectAnimator wobble = android.animation.ObjectAnimator.ofFloat(
-                            target, "rotation", -7f, 7f, -5f, 5f, 0f);
-                    wobble.setDuration(1600);
-                    wobble.setStartDelay(i * 140L);
-                    wobble.setRepeatCount(android.animation.ValueAnimator.INFINITE);
-                    wobble.setRepeatMode(android.animation.ValueAnimator.RESTART);
-                    wobble.start();
+                    int itemId = item.getId();
+                    if (itemId == shortsId || itemId == historyId) {
+                        android.animation.ObjectAnimator spin = android.animation.ObjectAnimator.ofFloat(
+                                target, "rotation", 0f, 360f);
+                        spin.setDuration(2000);
+                        spin.setInterpolator(new android.view.animation.LinearInterpolator());
+                        spin.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+                        spin.setRepeatMode(android.animation.ValueAnimator.RESTART);
+                        spin.start();
+                    } else {
+                        android.animation.ObjectAnimator wobble = android.animation.ObjectAnimator.ofFloat(
+                                target, "rotation", -7f, 7f, -5f, 5f, 0f);
+                        wobble.setDuration(1600);
+                        wobble.setStartDelay(i * 140L);
+                        wobble.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+                        wobble.setRepeatMode(android.animation.ValueAnimator.RESTART);
+                        wobble.start();
+                    }
                 }
             }
         });
@@ -1327,7 +1340,18 @@ public class MobileBrowseActivity extends MobileActivity
             onSectionChosen(sectionId);
             onYouPanelToggled(); // now that the chosen section is current: its name in the top bar
         });
-        if (sectionId == MediaGroup.TYPE_SHORTS || sectionId == VideoDownloads.SECTION_ID) {
+        if (sectionId == MediaGroup.TYPE_SHORTS || sectionId == MediaGroup.TYPE_HISTORY) {
+            View icon = row.findViewById(R.id.mobile_you_row_icon);
+            if (icon != null) {
+                icon.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                android.animation.ObjectAnimator spin = android.animation.ObjectAnimator.ofFloat(
+                        icon, "rotation", 0f, 360f);
+                spin.setDuration(2000);
+                spin.setInterpolator(new android.view.animation.LinearInterpolator());
+                spin.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+                spin.start();
+            }
+        } else if (sectionId == VideoDownloads.SECTION_ID) {
             View icon = row.findViewById(R.id.mobile_you_row_icon);
             if (icon != null) {
                 icon.setLayerType(View.LAYER_TYPE_HARDWARE, null);
