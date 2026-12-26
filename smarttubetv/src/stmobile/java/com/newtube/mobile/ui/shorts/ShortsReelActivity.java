@@ -468,24 +468,33 @@ public class ShortsReelActivity extends AppCompatActivity {
             loadMoreShorts();
         }
 
-        // Load metadata (avatar, subscribe state, like/comment counts)
-        Video v = new Video();
-        v.videoId = vid;
-        if (!mMetaCache.containsKey(vid)) {
-            MediaServiceManager.instance().loadMetadata(v, metadata -> {
+        // Load metadata (avatar, subscribe state, like/comment counts) without cancelling other items
+        fetchMetadata(position);
+        fetchMetadata(position + 1);
+    }
+
+    private void fetchMetadata(int position) {
+        if (position < 0 || position >= mVideoIds.size()) return;
+        String vid = mVideoIds.get(position);
+        if (mMetaCache.containsKey(vid)) return;
+        new Thread(() -> {
+            try {
+                MediaItemMetadata metadata = YouTubeServiceManager.instance()
+                        .getMediaItemService().getMetadata(vid);
                 if (metadata == null || isFinishing() || isDestroyed()) return;
                 mMetaCache.put(vid, metadata);
                 if (metadata.isSubscribed() && !TextUtils.isEmpty(metadata.getChannelId())) {
                     mSubscribedChannels.add(metadata.getChannelId());
                 }
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(position);
                     if (vh instanceof ShortViewHolder) {
                         bindMetadata((ShortViewHolder) vh, position, metadata);
                     }
                 });
-            });
-        }
+            } catch (Throwable ignored) {}
+        }).start();
     }
 
     private void loadMoreShorts() {
@@ -1147,6 +1156,8 @@ public class ShortsReelActivity extends AppCompatActivity {
         @Override
         public ShortViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
             FrameLayout container = new FrameLayout(parent.getContext());
+            container.setClipChildren(false);
+            container.setClipToPadding(false);
             container.setBackgroundColor(Color.BLACK);
             container.setLayoutParams(new RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1251,16 +1262,21 @@ public class ShortsReelActivity extends AppCompatActivity {
             metaLp.bottomMargin = dp(52);
             container.addView(metaBox, metaLp);
 
-            // Right-side vertical action stack: Like, Comment, Share
+            // Left-side vertical action stack: Like, Comment, Share, Save
             LinearLayout actionsCol = new LinearLayout(parent.getContext());
             actionsCol.setOrientation(LinearLayout.VERTICAL);
             actionsCol.setGravity(Gravity.CENTER_HORIZONTAL);
+            actionsCol.setClipChildren(false);
+            actionsCol.setClipToPadding(false);
 
             TextView likeIcon = new TextView(parent.getContext());
             likeIcon.setText("♡");
             likeIcon.setGravity(Gravity.CENTER);
             likeIcon.setTextColor(Color.WHITE);
-            likeIcon.setTextSize(26f);
+            likeIcon.setTextSize(24f);
+            likeIcon.setIncludeFontPadding(false);
+            likeIcon.setMinWidth(dp(44));
+            likeIcon.setPadding(dp(6), dp(4), dp(6), dp(4));
 
             TextView likeLabel = new TextView(parent.getContext());
             likeLabel.setText("Like");
@@ -1271,6 +1287,8 @@ public class ShortsReelActivity extends AppCompatActivity {
             LinearLayout likeWrap = new LinearLayout(parent.getContext());
             likeWrap.setOrientation(LinearLayout.VERTICAL);
             likeWrap.setGravity(Gravity.CENTER);
+            likeWrap.setClipChildren(false);
+            likeWrap.setClipToPadding(false);
             likeWrap.setPadding(dp(8), dp(6), dp(8), dp(10));
             likeWrap.addView(likeIcon);
             likeWrap.addView(likeLabel);
