@@ -1296,22 +1296,21 @@ public class MobileBrowseActivity extends MobileActivity
     }
 
     private void animateBottomNavItems() {
-        if (mBottomNav == null) return;
+        if (mBottomNav == null || mBottomNav.getChildCount() == 0) return;
         mBottomNav.post(() -> {
-            int[] ids = new int[]{
-                    MediaGroup.TYPE_SHORTS + ITEM_ID_OFFSET,
-                    VideoDownloads.SECTION_ID + ITEM_ID_OFFSET
-            };
-            for (int id : ids) {
-                View item = mBottomNav.findViewById(id);
+            ViewGroup menuView = (ViewGroup) mBottomNav.getChildAt(0);
+            if (menuView == null) return;
+            for (int i = 0; i < menuView.getChildCount(); i++) {
+                View item = menuView.getChildAt(i);
                 if (item != null && item.getTag(R.id.mobile_bottom_nav) == null) {
                     item.setTag(R.id.mobile_bottom_nav, Boolean.TRUE);
                     View target = item.findViewById(com.google.android.material.R.id.navigation_bar_item_icon_view);
                     if (target == null) target = item;
                     target.setLayerType(View.LAYER_TYPE_HARDWARE, null);
                     android.animation.ObjectAnimator wobble = android.animation.ObjectAnimator.ofFloat(
-                            target, "rotation", -8f, 8f, -6f, 6f, 0f);
-                    wobble.setDuration(1500);
+                            target, "rotation", -7f, 7f, -5f, 5f, 0f);
+                    wobble.setDuration(1600);
+                    wobble.setStartDelay(i * 140L);
                     wobble.setRepeatCount(android.animation.ValueAnimator.INFINITE);
                     wobble.setRepeatMode(android.animation.ValueAnimator.RESTART);
                     wobble.start();

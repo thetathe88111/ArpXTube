@@ -63,6 +63,7 @@ import com.liskovsoft.mediaserviceinterfaces.data.MediaItemMetadata;
 import com.liskovsoft.smartyoutubetv2.common.app.models.data.Video;
 import com.liskovsoft.smartyoutubetv2.common.app.presenters.ChannelPresenter;
 import com.liskovsoft.smartyoutubetv2.common.misc.MediaServiceManager;
+import com.liskovsoft.smartyoutubetv2.tv.R;
 import com.liskovsoft.youtubeapi.service.YouTubeServiceManager;
 
 import java.util.ArrayList;
@@ -162,7 +163,7 @@ public class ShortsReelActivity extends AppCompatActivity {
         mRecyclerView.addOnScrollListener(new RecyclerView.OnScrollListener() {
             @Override
             public void onScrollStateChanged(@NonNull RecyclerView rv, int newState) {
-                if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                if (newState == RecyclerView.SCROLL_STATE_SETTLING || newState == RecyclerView.SCROLL_STATE_IDLE) {
                     View snapView = mSnapHelper.findSnapView(mLayoutManager);
                     if (snapView != null) {
                         int pos = mLayoutManager.getPosition(snapView);
@@ -359,7 +360,7 @@ public class ShortsReelActivity extends AppCompatActivity {
                 .setMaxVideoSize(1280, 1920)
                 .setMinVideoSize(640, 640));
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                .setBufferDurationsMs(1500, 12000, 250, 500)
+                .setBufferDurationsMs(1000, 10000, 150, 350)
                 .build();
         DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
                 .setAllowCrossProtocolRedirects(true);
@@ -638,29 +639,43 @@ public class ShortsReelActivity extends AppCompatActivity {
         holder.subBtn.setBackground(subscribePillBg(subbed));
         holder.subBtn.setVisibility(TextUtils.isEmpty(chId) ? View.GONE : View.VISIBLE);
 
-        String likeCount = !TextUtils.isEmpty(meta.getLikeCount()) ? meta.getLikeCount() : "Like";
         boolean liked = mLikedIds.contains(mVideoIds.get(position));
-        holder.likeLabel.setText(liked ? "Liked" : likeCount);
+        String likeCount = !TextUtils.isEmpty(meta.getLikeCount()) ? meta.getLikeCount() : (liked ? "1" : "Like");
+        if (liked && !TextUtils.isEmpty(meta.getLikeCount())) {
+            likeCount = bumpCountString(meta.getLikeCount(), 1);
+        }
+        holder.likeLabel.setText(likeCount);
 
         String commentCount = !TextUtils.isEmpty(meta.getCommentsCount()) ? meta.getCommentsCount() : "0";
         holder.commentLabel.setText(commentCount);
+    }
+
+    private String bumpCountString(String raw, int delta) {
+        try {
+            long val = Long.parseLong(raw.replaceAll("[^0-9]", ""));
+            if (raw.matches("^[0-9,]+$")) {
+                return String.valueOf(Math.max(0, val + delta));
+            }
+        } catch (Throwable ignored) {}
+        return raw;
     }
 
     private void toggleLike(int position, TextView likeIcon, TextView likeLabel) {
         if (position < 0 || position >= mVideoIds.size()) return;
         String videoId = mVideoIds.get(position);
         boolean nowLiked = !mLikedIds.contains(videoId);
+        MediaItemMetadata meta = mMetaCache.get(videoId);
+        String baseCount = meta != null && !TextUtils.isEmpty(meta.getLikeCount()) ? meta.getLikeCount() : null;
         if (nowLiked) {
             mLikedIds.add(videoId);
             likeIcon.setText("♥");
             likeIcon.setTextColor(0xFFFF4757);
-            likeLabel.setText("Liked");
+            likeLabel.setText(baseCount != null ? bumpCountString(baseCount, 1) : "1");
         } else {
             mLikedIds.remove(videoId);
             likeIcon.setText("♡");
             likeIcon.setTextColor(Color.WHITE);
-            MediaItemMetadata meta = mMetaCache.get(videoId);
-            likeLabel.setText(meta != null && !TextUtils.isEmpty(meta.getLikeCount()) ? meta.getLikeCount() : "Like");
+            likeLabel.setText(baseCount != null ? baseCount : "Like");
         }
 
         likeIcon.animate().scaleX(1.3f).scaleY(1.3f).setDuration(120)
@@ -889,7 +904,21 @@ public class ShortsReelActivity extends AppCompatActivity {
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(dp(16), dp(8), dp(16), dp(20));
 
-        appendCommentsToList(list, items);
+        final EditText input = new EditText(this);
+        input.setHint("Add a comment...");
+        input.setHintTextColor(0x88FFFFFF);
+        input.setTextColor(Color.WHITE);
+        input.setTextSize(14f);
+        GradientDrawable inputBg = new GradientDrawable();
+        inputBg.setColor(0x22FFFFFF);
+        inputBg.setCornerRadius(dp(20));
+        input.setBackground(inputBg);
+        input.setPadding(dp(14), dp(8), dp(14), dp(8));
+
+        final String activeVid = (mCurrentPos >= 0 && mCurrentPos < mVideoIds.size())
+                ? mVideoIds.get(mCurrentPos) : "";
+        final String[] replyTargetId = new String[]{null};
+        appendCommentsToList(list, items, activeVid, input, replyTargetId);
 
         if (!TextUtils.isEmpty(group.getNextCommentsKey())) {
             final String[] nextKeyHolder = new String[]{group.getNextCommentsKey()};
@@ -912,7 +941,7 @@ public class ShortsReelActivity extends AppCompatActivity {
                         runOnUiThread(() -> {
                             list.removeView(loadMoreBtn);
                             if (more != null && more.getComments() != null) {
-                                appendCommentsToList(list, more.getComments());
+                                appendCommentsToList(list, more.getComments(), activeVid, input, replyTargetId);
                             }
                             String nk = more != null ? more.getNextCommentsKey() : null;
                             nextKeyHolder[0] = nk;
@@ -941,17 +970,6 @@ public class ShortsReelActivity extends AppCompatActivity {
         composer.setGravity(Gravity.CENTER_VERTICAL);
         composer.setPadding(dp(12), dp(8), dp(12), dp(12));
 
-        EditText input = new EditText(this);
-        input.setHint("Add a comment...");
-        input.setHintTextColor(0x88FFFFFF);
-        input.setTextColor(Color.WHITE);
-        input.setTextSize(14f);
-        GradientDrawable inputBg = new GradientDrawable();
-        inputBg.setColor(0x22FFFFFF);
-        inputBg.setCornerRadius(dp(20));
-        input.setBackground(inputBg);
-        input.setPadding(dp(14), dp(8), dp(14), dp(8));
-
         TextView sendBtn = new TextView(this);
         sendBtn.setText("Send");
         sendBtn.setTextColor(Color.BLACK);
@@ -974,25 +992,31 @@ public class ShortsReelActivity extends AppCompatActivity {
             String txt = input.getText() != null ? input.getText().toString().trim() : "";
             if (txt.isEmpty() || activePos < 0 || activePos >= mVideoIds.size()) return;
             String vid = mVideoIds.get(activePos);
+            String parentId = replyTargetId[0];
             sendBtn.setEnabled(false);
             new Thread(() -> {
                 try {
-                    CommentItem posted = YouTubeServiceManager.instance().getCommentsService()
-                            .createCommentObserve(vid, txt)
-                            .blockingFirst();
+                    com.liskovsoft.mediaserviceinterfaces.CommentsService cs =
+                            YouTubeServiceManager.instance().getCommentsService();
+                    CommentItem posted = TextUtils.isEmpty(parentId)
+                            ? cs.createCommentObserve(vid, txt).blockingFirst()
+                            : cs.createReplyObserve(vid, parentId, txt).blockingFirst();
                     runOnUiThread(() -> {
                         sendBtn.setEnabled(true);
                         input.setText("");
-                        Toast.makeText(this, "Comment posted!", Toast.LENGTH_SHORT).show();
-                        if (posted != null) {
-                            TextView tv = new TextView(this);
-                            tv.setText((!TextUtils.isEmpty(posted.getAuthorName()) ? posted.getAuthorName() : "You")
-                                    + "\n" + (!TextUtils.isEmpty(posted.getMessage()) ? posted.getMessage() : txt));
-                            tv.setTextColor(Color.WHITE);
-                            tv.setTextSize(14f);
-                            tv.setPadding(0, dp(8), 0, dp(8));
-                            list.addView(tv, 0);
-                        }
+                        input.setHint("Add a comment...");
+                        replyTargetId[0] = null;
+                        Toast.makeText(this, TextUtils.isEmpty(parentId) ? "Comment posted!" : "Reply posted!", Toast.LENGTH_SHORT).show();
+                        View row = buildCommentRow(
+                                posted != null && !TextUtils.isEmpty(posted.getAuthorName()) ? posted.getAuthorName() : "You",
+                                posted != null ? posted.getAuthorPhoto() : null,
+                                "Just now",
+                                posted != null && !TextUtils.isEmpty(posted.getMessage()) ? posted.getMessage() : txt,
+                                "0",
+                                posted != null ? posted.getId() : null,
+                                posted != null ? posted.getReplyCount() : null,
+                                vid, input, replyTargetId);
+                        list.addView(row, 0);
                     });
                 } catch (Throwable t) {
                     runOnUiThread(() -> {
@@ -1009,53 +1033,98 @@ public class ShortsReelActivity extends AppCompatActivity {
         sheet.show();
     }
 
-    private void appendCommentsToList(LinearLayout list, List<CommentItem> items) {
+    private void appendCommentsToList(LinearLayout list, List<CommentItem> items, String videoId,
+                                      EditText input, String[] replyTargetId) {
         if (items == null) return;
         for (CommentItem c : items) {
             if (c == null) continue;
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setPadding(0, dp(10), 0, dp(10));
-
-            ImageView av = new ImageView(this);
-            av.setBackground(glassCircleBg());
-            LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(34), dp(34));
-            avLp.rightMargin = dp(12);
-            row.addView(av, avLp);
-            if (!TextUtils.isEmpty(c.getAuthorPhoto())) {
-                Glide.with(this).load(c.getAuthorPhoto()).circleCrop().into(av);
-            }
-
-            LinearLayout col = new LinearLayout(this);
-            col.setOrientation(LinearLayout.VERTICAL);
-            String author = !TextUtils.isEmpty(c.getAuthorName()) ? c.getAuthorName() : "User";
-            String date = !TextUtils.isEmpty(c.getPublishedDate()) ? " • " + c.getPublishedDate() : "";
-            TextView metaTv = new TextView(this);
-            metaTv.setText(author + date);
-            metaTv.setTextColor(0x99FFFFFF);
-            metaTv.setTextSize(12f);
-            col.addView(metaTv);
-
-            TextView msgTv = new TextView(this);
-            msgTv.setText(!TextUtils.isEmpty(c.getMessage()) ? c.getMessage() : "");
-            msgTv.setTextColor(Color.WHITE);
-            msgTv.setTextSize(14f);
-            msgTv.setPadding(0, dp(3), 0, dp(4));
-            col.addView(msgTv);
-
-            String likes = !TextUtils.isEmpty(c.getLikeCount()) ? "👍 " + c.getLikeCount() : "";
-            String replies = !TextUtils.isEmpty(c.getReplyCount()) ? "   💬 " + c.getReplyCount() : "";
-            if (!likes.isEmpty() || !replies.isEmpty()) {
-                TextView statsTv = new TextView(this);
-                statsTv.setText((likes + replies).trim());
-                statsTv.setTextColor(0xAAFFFFFF);
-                statsTv.setTextSize(12f);
-                col.addView(statsTv);
-            }
-
-            row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (TextUtils.isEmpty(c.getMessage()) && TextUtils.isEmpty(c.getAuthorName())) continue;
+            String author = !TextUtils.isEmpty(c.getAuthorName()) ? c.getAuthorName() : "YouTube User";
+            String date = !TextUtils.isEmpty(c.getPublishedDate()) ? c.getPublishedDate() : "";
+            String msg = !TextUtils.isEmpty(c.getMessage()) ? c.getMessage() : "";
+            View row = buildCommentRow(author, c.getAuthorPhoto(), date, msg,
+                    c.getLikeCount(), c.getId(), c.getReplyCount(), videoId, input, replyTargetId);
             list.addView(row);
         }
+    }
+
+    private View buildCommentRow(String author, String photoUrl, String date, String msg,
+                                 String likeCount, String commentId, String replyCount,
+                                 String videoId, EditText input, String[] replyTargetId) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(10), 0, dp(10));
+
+        ImageView av = new ImageView(this);
+        av.setBackground(glassCircleBg());
+        LinearLayout.LayoutParams avLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        avLp.rightMargin = dp(12);
+        row.addView(av, avLp);
+        if (!TextUtils.isEmpty(photoUrl)) {
+            Glide.with(this).load(photoUrl).circleCrop().into(av);
+        }
+
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        TextView metaTv = new TextView(this);
+        metaTv.setText(author + (!TextUtils.isEmpty(date) ? " • " + date : ""));
+        metaTv.setTextColor(0x99FFFFFF);
+        metaTv.setTextSize(12f);
+        col.addView(metaTv);
+
+        TextView msgTv = new TextView(this);
+        msgTv.setText(msg);
+        msgTv.setTextColor(Color.WHITE);
+        msgTv.setTextSize(14f);
+        msgTv.setPadding(0, dp(3), 0, dp(6));
+        col.addView(msgTv);
+
+        LinearLayout actRow = new LinearLayout(this);
+        actRow.setOrientation(LinearLayout.HORIZONTAL);
+        actRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final boolean[] cLiked = new boolean[]{false};
+        TextView likeBtn = new TextView(this);
+        String initLike = !TextUtils.isEmpty(likeCount) ? likeCount : "0";
+        likeBtn.setText("👍 " + initLike);
+        likeBtn.setTextColor(0xCCFFFFFF);
+        likeBtn.setTextSize(12.5f);
+        likeBtn.setPadding(0, dp(4), dp(18), dp(4));
+        likeBtn.setOnClickListener(v -> {
+            cLiked[0] = !cLiked[0];
+            likeBtn.setTextColor(cLiked[0] ? 0xFF3EA6FF : 0xCCFFFFFF);
+            likeBtn.setText("👍 " + (cLiked[0] ? bumpCountString(initLike, 1) : initLike));
+            if (!TextUtils.isEmpty(commentId)) {
+                new Thread(() -> {
+                    try {
+                        YouTubeServiceManager.instance().getCommentsService()
+                                .toggleLikeObserve(commentId).blockingFirst();
+                    } catch (Throwable ignored) {}
+                }).start();
+            }
+        });
+        actRow.addView(likeBtn);
+
+        TextView replyBtn = new TextView(this);
+        replyBtn.setText(!TextUtils.isEmpty(replyCount) ? "💬 " + replyCount + "  Reply" : "💬 Reply");
+        replyBtn.setTextColor(0xCCFFFFFF);
+        replyBtn.setTextSize(12.5f);
+        replyBtn.setPadding(dp(4), dp(4), dp(12), dp(4));
+        replyBtn.setOnClickListener(v -> {
+            if (!TextUtils.isEmpty(commentId)) {
+                if (replyTargetId != null) replyTargetId[0] = commentId;
+                input.setHint("Reply to " + author + "...");
+                input.requestFocus();
+                android.view.inputmethod.InputMethodManager imm = (android.view.inputmethod.InputMethodManager)
+                        getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(input, 0);
+            }
+        });
+        actRow.addView(replyBtn);
+
+        col.addView(actRow);
+        row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return row;
     }
 
     private void shareShort(int position) {
@@ -1163,9 +1232,8 @@ public class ShortsReelActivity extends AppCompatActivity {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
 
-            PlayerView pv = new PlayerView(parent.getContext());
-            pv.setUseController(false);
-            pv.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
+            PlayerView pv = (PlayerView) android.view.LayoutInflater.from(parent.getContext())
+                    .inflate(R.layout.view_shorts_player, container, false);
             container.addView(pv, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
