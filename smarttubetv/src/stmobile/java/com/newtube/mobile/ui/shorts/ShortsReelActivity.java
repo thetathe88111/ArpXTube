@@ -22,7 +22,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
-import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -97,21 +97,28 @@ public class ShortsReelActivity extends AppCompatActivity {
     private static SimpleCache sShortsCache;
     private MediaGroup mLastShortsGroup;
     private boolean mLoadingMoreShorts;
-    private ProgressBar mBottomProgress;
+    private boolean mShortsFallbackMode;
+    private SeekBar mSeekBar;
+    private boolean mUserScrubbing;
     private int mCurrentPos = -1;
 
     private final Handler mHandler = new Handler(Looper.getMainLooper());
+    private final Runnable mHideScrubRunnable = () -> {
+        if (mSeekBar != null && !mUserScrubbing) {
+            mSeekBar.animate().alpha(0.15f).setDuration(300).start();
+        }
+    };
     private final Runnable mProgressTick = new Runnable() {
         @Override
         public void run() {
-            if (mPlayer != null && mBottomProgress != null) {
+            if (mPlayer != null && mSeekBar != null && !mUserScrubbing) {
                 long dur = mPlayer.getDuration();
                 long pos = mPlayer.getCurrentPosition();
                 if (dur > 0) {
                     int permille = (int) Math.min(1000, Math.max(0, (pos * 1000L) / dur));
-                    mBottomProgress.setProgress(permille);
+                    mSeekBar.setProgress(permille);
                 } else {
-                    mBottomProgress.setProgress(0);
+                    mSeekBar.setProgress(0);
                 }
             }
             mHandler.postDelayed(this, 200);
@@ -212,26 +219,61 @@ public class ShortsReelActivity extends AppCompatActivity {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP));
 
-        // Bottom thin red progress bar
-        mBottomProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        mBottomProgress.setMax(1000);
-        mBottomProgress.setProgress(0);
+        // Interactive bottom red scrub bar (auto-fades after 2.5s; touch/drag to reveal & seek)
+        mSeekBar = new SeekBar(this);
+        mSeekBar.setMax(1000);
+        mSeekBar.setProgress(0);
+        mSeekBar.setPadding(0, dp(10), 0, dp(10));
         GradientDrawable track = new GradientDrawable();
         track.setColor(0x33FFFFFF);
+        track.setSize(0, dp(3));
         GradientDrawable fill = new GradientDrawable();
         fill.setColor(0xFFFF0033);
+        fill.setSize(0, dp(3));
         ClipDrawable clip = new ClipDrawable(fill, Gravity.START, ClipDrawable.HORIZONTAL);
         LayerDrawable layers = new LayerDrawable(new android.graphics.drawable.Drawable[]{track, clip});
         layers.setId(0, android.R.id.background);
         layers.setId(1, android.R.id.progress);
-        mBottomProgress.setProgressDrawable(layers);
+        mSeekBar.setProgressDrawable(layers);
+        GradientDrawable thumb = new GradientDrawable();
+        thumb.setShape(GradientDrawable.OVAL);
+        thumb.setColor(0xFFFF0033);
+        thumb.setSize(dp(12), dp(12));
+        mSeekBar.setThumb(thumb);
+        mSeekBar.setSplitTrack(false);
+
+        mSeekBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (fromUser && mPlayer != null) {
+                    long dur = mPlayer.getDuration();
+                    if (dur > 0) {
+                        mPlayer.seekTo((dur * progress) / 1000L);
+                    }
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar sb) {
+                mUserScrubbing = true;
+                mHandler.removeCallbacks(mHideScrubRunnable);
+                sb.animate().alpha(1f).setDuration(120).start();
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar sb) {
+                mUserScrubbing = false;
+                scheduleScrubFade();
+            }
+        });
 
         FrameLayout.LayoutParams progLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(3),
+                dp(30),
                 Gravity.BOTTOM);
-        progLp.bottomMargin = dp(8);
-        root.addView(mBottomProgress, progLp);
+        progLp.bottomMargin = dp(2);
+        root.addView(mSeekBar, progLp);
+        scheduleScrubFade();
 
         setContentView(root);
 
@@ -239,6 +281,11 @@ public class ShortsReelActivity extends AppCompatActivity {
         mRecyclerView.scrollToPosition(safeStart);
         mRecyclerView.post(() -> playAt(safeStart));
         mHandler.post(mProgressTick);
+    }
+
+    private void scheduleScrubFade() {
+        mHandler.removeCallbacks(mHideScrubRunnable);
+        mHandler.postDelayed(mHideScrubRunnable, 2500);
     }
 
     private GradientDrawable glassCircleBg() {
@@ -412,6 +459,10 @@ public class ShortsReelActivity extends AppCompatActivity {
         preloadUrl(position + 2);
         preloadUrl(position + 3);
 
+        if (mSeekBar != null) {
+            mSeekBar.setAlpha(1f);
+            scheduleScrubFade();
+        }
         // Endless Shorts: fetch more Shorts when within 6 items of the end
         if (position >= mVideoIds.size() - 6) {
             loadMoreShorts();
@@ -444,35 +495,44 @@ public class ShortsReelActivity extends AppCompatActivity {
             try {
                 com.liskovsoft.mediaserviceinterfaces.ContentService cs =
                         YouTubeServiceManager.instance().getContentService();
-                MediaGroup group = (mLastShortsGroup == null)
-                        ? cs.getShortsObserve().blockingFirst()
-                        : cs.continueGroup(mLastShortsGroup);
+                MediaGroup group = null;
+                if (!mShortsFallbackMode) {
+                    group = (mLastShortsGroup == null)
+                            ? cs.getShortsObserve().blockingFirst()
+                            : cs.continueGroup(mLastShortsGroup);
+                }
+                List<com.liskovsoft.mediaserviceinterfaces.data.MediaItem> items =
+                        group != null ? group.getMediaItems() : null;
+                if (items == null || items.isEmpty()) {
+                    mShortsFallbackMode = true;
+                    group = cs.getRecommendedObserve().blockingFirst();
+                    items = group != null ? group.getMediaItems() : null;
+                }
                 if (group != null) {
                     mLastShortsGroup = group;
-                    List<com.liskovsoft.mediaserviceinterfaces.data.MediaItem> items = group.getMediaItems();
-                    if (items != null && !items.isEmpty()) {
-                        List<String> newIds = new ArrayList<>();
-                        List<String> newTitles = new ArrayList<>();
-                        List<String> newChans = new ArrayList<>();
-                        for (com.liskovsoft.mediaserviceinterfaces.data.MediaItem it : items) {
-                            if (it != null && !TextUtils.isEmpty(it.getVideoId()) && !mVideoIds.contains(it.getVideoId())) {
-                                newIds.add(it.getVideoId());
-                                newTitles.add(it.getTitle() != null ? it.getTitle() : "");
-                                newChans.add(it.getAuthor() != null ? it.getAuthor() : "");
+                }
+                if (items != null && !items.isEmpty()) {
+                    List<String> newIds = new ArrayList<>();
+                    List<String> newTitles = new ArrayList<>();
+                    List<String> newChans = new ArrayList<>();
+                    for (com.liskovsoft.mediaserviceinterfaces.data.MediaItem it : items) {
+                        if (it != null && !TextUtils.isEmpty(it.getVideoId()) && !mVideoIds.contains(it.getVideoId())) {
+                            newIds.add(it.getVideoId());
+                            newTitles.add(it.getTitle() != null ? it.getTitle() : "");
+                            newChans.add(it.getAuthor() != null ? it.getAuthor() : "");
+                        }
+                    }
+                    if (!newIds.isEmpty()) {
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) return;
+                            int start = mVideoIds.size();
+                            mVideoIds.addAll(newIds);
+                            mTitles.addAll(newTitles);
+                            mChannels.addAll(newChans);
+                            if (mRecyclerView.getAdapter() != null) {
+                                mRecyclerView.getAdapter().notifyItemRangeInserted(start, newIds.size());
                             }
-                        }
-                        if (!newIds.isEmpty()) {
-                            runOnUiThread(() -> {
-                                if (isFinishing() || isDestroyed()) return;
-                                int start = mVideoIds.size();
-                                mVideoIds.addAll(newIds);
-                                mTitles.addAll(newTitles);
-                                mChannels.addAll(newChans);
-                                if (mRecyclerView.getAdapter() != null) {
-                                    mRecyclerView.getAdapter().notifyItemRangeInserted(start, newIds.size());
-                                }
-                            });
-                        }
+                        });
                     }
                 }
             } catch (Throwable ignored) {
@@ -1047,6 +1107,21 @@ public class ShortsReelActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (mPlayer != null && mCurrentPos >= 0) {
+            RecyclerView.ViewHolder vh = mRecyclerView.findViewHolderForAdapterPosition(mCurrentPos);
+            if (vh instanceof ShortViewHolder) {
+                ((ShortViewHolder) vh).playerView.setPlayer(mPlayer);
+            }
+            mPlayer.setPlayWhenReady(true);
+            mPlayer.play();
+        }
+        mHandler.removeCallbacks(mProgressTick);
+        mHandler.post(mProgressTick);
+    }
+
+    @Override
     protected void onPause() {
         super.onPause();
         if (mPlayer != null) mPlayer.pause();
@@ -1055,6 +1130,7 @@ public class ShortsReelActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         mHandler.removeCallbacks(mProgressTick);
+        mHandler.removeCallbacks(mHideScrubRunnable);
         if (mPlayer != null) {
             mPlayer.release();
             mPlayer = null;

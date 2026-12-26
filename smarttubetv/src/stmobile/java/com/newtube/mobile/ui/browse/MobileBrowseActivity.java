@@ -1295,6 +1295,31 @@ public class MobileBrowseActivity extends MobileActivity
         sheet.show();
     }
 
+    private void animateBottomNavItems() {
+        if (mBottomNav == null) return;
+        mBottomNav.post(() -> {
+            int[] ids = new int[]{
+                    MediaGroup.TYPE_SHORTS + ITEM_ID_OFFSET,
+                    VideoDownloads.SECTION_ID + ITEM_ID_OFFSET
+            };
+            for (int id : ids) {
+                View item = mBottomNav.findViewById(id);
+                if (item != null && item.getTag(R.id.mobile_bottom_nav) == null) {
+                    item.setTag(R.id.mobile_bottom_nav, Boolean.TRUE);
+                    View target = item.findViewById(com.google.android.material.R.id.navigation_bar_item_icon_view);
+                    if (target == null) target = item;
+                    target.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                    android.animation.ObjectAnimator wobble = android.animation.ObjectAnimator.ofFloat(
+                            target, "rotation", -8f, 8f, -6f, 6f, 0f);
+                    wobble.setDuration(1500);
+                    wobble.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+                    wobble.setRepeatMode(android.animation.ValueAnimator.RESTART);
+                    wobble.start();
+                }
+            }
+        });
+    }
+
     private void addYouSectionRow(BrowseSection section) {
         int sectionId = section.getId();
         View row = addYouRow(section.getResId(), section.getTitle(), () -> {
@@ -1303,6 +1328,17 @@ public class MobileBrowseActivity extends MobileActivity
             onSectionChosen(sectionId);
             onYouPanelToggled(); // now that the chosen section is current: its name in the top bar
         });
+        if (sectionId == MediaGroup.TYPE_SHORTS || sectionId == VideoDownloads.SECTION_ID) {
+            View icon = row.findViewById(R.id.mobile_you_row_icon);
+            if (icon != null) {
+                icon.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                android.animation.ObjectAnimator wobble = android.animation.ObjectAnimator.ofFloat(
+                        icon, "rotation", -10f, 10f, -8f, 8f, 0f);
+                wobble.setDuration(1400);
+                wobble.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+                wobble.start();
+            }
+        }
         row.setOnLongClickListener(v -> {
             if (mPresenter != null) {
                 mPresenter.onSectionLongPressed(sectionId);
@@ -1795,6 +1831,7 @@ public class MobileBrowseActivity extends MobileActivity
             return;
         }
         rebuildBottomNav();
+        animateBottomNavItems();
         if (mYouShowing) {
             rebuildYouRows();
         }
